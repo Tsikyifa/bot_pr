@@ -3,8 +3,15 @@ import cors from 'cors';
 import { WebSocketServer, WebSocket } from 'ws';
 import { BrowserBot } from './browserBot.js';
 import { StatsStore } from './statsStore.js';
+import { TorManager } from './torManager.js';
 import { WorkersStore } from './workersStore.js';
-import type { BrowserBotConfig, DashboardState, WorkerProfile } from './types.js';
+import type {
+  BrowserBotConfig,
+  DashboardState,
+  WorkerNetworkMode,
+  WorkerProfile,
+  WorkerProxyConfig,
+} from './types.js';
 import dotenv from 'dotenv';
 
 dotenv.config();
@@ -18,6 +25,7 @@ app.use(express.json());
 const wss = new WebSocketServer({ port: 3002 });
 
 const statsStore = new StatsStore();
+const torManager = new TorManager();
 const workersStore = new WorkersStore();
 const bots = new Map<string, BrowserBot>();
 const clients: Set<WebSocket> = new Set();
@@ -48,6 +56,7 @@ function getDashboardState(): DashboardState {
   return {
     workers,
     history: statsStore.getSummary(),
+    torInstalled: torManager.isInstalled(),
   };
 }
 
@@ -66,7 +75,10 @@ function createBotForProfile(profile: WorkerProfile): BrowserBot {
     name: profile.name,
     profileDirName: profile.profileDirName,
     targetAccount: profile.targetAccount,
+    networkMode: profile.networkMode,
+    proxy: profile.proxy,
     statsStore,
+    torManager,
   });
   bot.onStateUpdate(() => {
     broadcastDashboard();
@@ -104,24 +116,70 @@ app.post('/api/stats/reset', (_req, res) => {
 
 // Workers management
 app.post('/api/workers', (req, res) => {
-  const { name, targetAccount } = (req.body || {}) as { name?: string; targetAccount?: string };
-  const profile = workersStore.add(name || '', targetAccount);
-  createBotForProfile(profile);
-  broadcastDashboard();
-  res.status(201).json({ worker: profile, dashboard: getDashboardState() });
+  try {
+    const { name, targetAccount, networkMode, proxy } = (req.body || {}) as {
+      name?: string;
+      targetAccount?: string;
+      networkMode?: WorkerNetworkMode;
+      proxy?: Partial<WorkerProxyConfig> | null;
+    };
+    const profile = workersStore.add(name || '', targetAccount, proxy, networkMode);
+    createBotForProfile(profile);
+    broadcastDashboard();
+    res.status(201).json({ worker: profile, dashboard: getDashboardState() });
+  } catch (error: unknown) {
+    res.status(400).json({ error: getErrorMessage(error) });
+  }
 });
 
-app.patch('/api/workers/:id', (req, res) => {
-  const { id } = req.params;
-  const { name, targetAccount } = (req.body || {}) as { name?: string; targetAccount?: string };
-  const updated = workersStore.update(id, { name, targetAccount });
-  if (!updated) {
+app.patch('/api/workers/:id', async (req, res) => {
+  try {
+    const { id } = req.params;
+    const { name, targetAccount, networkMode, proxy } = (req.body || {}) as {
+      name?: string;
+      targetAccount?: string;
+      networkMode?: WorkerNetworkMode;
+      proxy?: Partial<WorkerProxyConfig> | null;
+    };
+    const updated = workersStore.update(id, { name, targetAccount, networkMode, proxy });
+    if (!updated) {
+      return res.status(404).json({ error: 'Compte introuvable' });
+    }
+    const bot = bots.get(id);
+    if (bot) {
+      await bot.setWorkerInfo(updated.name, updated.targetAccount, updated.proxy, updated.networkMode);
+    }
+    broadcastDashboard();
+    res.json({ worker: updated, dashboard: getDashboardState() });
+  } catch (error: unknown) {
+    res.status(400).json({ error: getErrorMessage(error) });
+  }
+});
+
+app.post('/api/workers/:id/check-ip', async (req, res) => {
+  const bot = bots.get(req.params.id);
+  if (!bot) {
     return res.status(404).json({ error: 'Compte introuvable' });
   }
-  const bot = bots.get(id);
-  bot?.setWorkerInfo(updated.name, updated.targetAccount);
-  broadcastDashboard();
-  res.json({ worker: updated, dashboard: getDashboardState() });
+  try {
+    const ip = await bot.checkPublicIp();
+    res.json({ ip, dashboard: getDashboardState() });
+  } catch (error: unknown) {
+    res.status(500).json({ error: getErrorMessage(error) });
+  }
+});
+
+app.post('/api/workers/:id/tor/new-ip', async (req, res) => {
+  const bot = bots.get(req.params.id);
+  if (!bot) {
+    return res.status(404).json({ error: 'Compte introuvable' });
+  }
+  try {
+    const ip = await bot.rotateTorIp();
+    res.json({ ip, dashboard: getDashboardState() });
+  } catch (error: unknown) {
+    res.status(500).json({ error: getErrorMessage(error) });
+  }
 });
 
 app.delete('/api/workers/:id', async (req, res) => {
@@ -130,6 +188,7 @@ app.delete('/api/workers/:id', async (req, res) => {
   if (bot) {
     await bot.closeContext();
   }
+  await torManager.stopWorker(id);
   const removed = workersStore.remove(id);
   if (!removed) {
     return res.status(400).json({ error: 'Impossible de supprimer ce compte (au moins un compte doit rester)' });
@@ -204,6 +263,21 @@ app.post('/api/workers/stop-all', (_req, res) => {
   }
   res.json({ message: 'Tous les comptes ont été arrêtés' });
 });
+
+let shuttingDown = false;
+async function shutdown() {
+  if (shuttingDown) return;
+  shuttingDown = true;
+  for (const bot of bots.values()) {
+    await bot.closeContext();
+  }
+  await torManager.stopAll();
+  process.exit(0);
+}
+
+process.on('SIGINT', () => void shutdown());
+process.on('SIGTERM', () => void shutdown());
+process.on('SIGHUP', () => void shutdown());
 
 app.listen(PORT, () => {
   console.log(`Serveur HTTP démarré sur http://localhost:${PORT}`);

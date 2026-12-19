@@ -27,6 +27,14 @@ interface StatsSummary {
   last7Days: DailyStatEntry[];
 }
 
+interface WorkerProxyConfig {
+  server: string;
+  username?: string;
+  password?: string;
+}
+
+type WorkerNetworkMode = 'direct' | 'proxy' | 'tor';
+
 interface BotState {
   running: boolean;
   stats: {
@@ -37,6 +45,8 @@ interface BotState {
   lastActivity?: string;
   logs: LogEntry[];
   pausedReason?: string | null;
+  detectedIp?: string | null;
+  torPort?: number | null;
 }
 
 interface WorkerState {
@@ -44,12 +54,15 @@ interface WorkerState {
   name: string;
   targetAccount?: string;
   profileDirName: string;
+  networkMode?: WorkerNetworkMode;
+  proxy?: WorkerProxyConfig;
   bot: BotState;
 }
 
 interface DashboardState {
   workers: WorkerState[];
   history: StatsSummary;
+  torInstalled?: boolean;
 }
 
 interface ToastMessage {
@@ -123,6 +136,11 @@ function App() {
   const [editingWorkerId, setEditingWorkerId] = useState<string | null>(null);
   const [editName, setEditName] = useState('');
   const [editTargetAccount, setEditTargetAccount] = useState('');
+  const [editNetworkMode, setEditNetworkMode] = useState<WorkerNetworkMode>('direct');
+  const [editProxyServer, setEditProxyServer] = useState('');
+  const [editProxyUsername, setEditProxyUsername] = useState('');
+  const [editProxyPassword, setEditProxyPassword] = useState('');
+  const [torInstalled, setTorInstalled] = useState(true);
   const [loading, setLoading] = useState(false);
   const [wsConnected, setWsConnected] = useState(false);
   const [logFilter, setLogFilter] = useState<LogFilter>('all');
@@ -146,6 +164,9 @@ function App() {
   const applyDashboard = useCallback((data: DashboardState) => {
     if (Array.isArray(data.workers)) {
       setWorkers(data.workers);
+    }
+    if (typeof data.torInstalled === 'boolean') {
+      setTorInstalled(data.torInstalled);
     }
     if (data.history) {
       setHistoryStats(data.history);
@@ -369,18 +390,67 @@ function App() {
         body: JSON.stringify({
           name: editName,
           targetAccount: editTargetAccount,
+          networkMode: editNetworkMode,
+          proxy:
+            editNetworkMode === 'proxy' && editProxyServer.trim()
+              ? {
+                  server: editProxyServer.trim(),
+                  username: editProxyUsername.trim() || undefined,
+                  password: editProxyPassword.trim() || undefined,
+                }
+              : null,
         }),
       });
       const data = await response.json();
       if (response.ok) {
         if (data.dashboard) applyDashboard(data.dashboard);
         setEditingWorkerId(null);
-        showToast('success', 'Compte mis à jour');
+        showToast('success', 'Configuration réseau et compte mis à jour');
       } else {
         showToast('error', `Erreur : ${data.error}`);
       }
     } catch {
       showToast('error', 'Impossible de modifier ce compte');
+    } finally {
+      setLoading(false);
+    }
+  };
+
+  const checkWorkerIp = async (worker: WorkerState) => {
+    setLoading(true);
+    try {
+      const response = await fetch(`${API_URL}/api/workers/${worker.id}/check-ip`, {
+        method: 'POST',
+      });
+      const data = await response.json();
+      if (response.ok) {
+        if (data.dashboard) applyDashboard(data.dashboard);
+        showToast('info', `${worker.name} — IP publique : ${data.ip}`);
+      } else {
+        showToast('error', `Échec vérification IP (${worker.name}) : ${data.error}`);
+      }
+    } catch {
+      showToast('error', `Impossible de vérifier l’IP de ${worker.name}`);
+    } finally {
+      setLoading(false);
+    }
+  };
+
+  const rotateWorkerTorIp = async (worker: WorkerState) => {
+    setLoading(true);
+    try {
+      const response = await fetch(`${API_URL}/api/workers/${worker.id}/tor/new-ip`, {
+        method: 'POST',
+      });
+      const data = await response.json();
+      if (response.ok) {
+        if (data.dashboard) applyDashboard(data.dashboard);
+        showToast('success', `${worker.name} — Nouvelle IP Tor : ${data.ip}`);
+      } else {
+        showToast('error', `Échec changement IP Tor (${worker.name}) : ${data.error}`);
+      }
+    } catch {
+      showToast('error', `Impossible de renouveler l’IP Tor de ${worker.name}`);
     } finally {
       setLoading(false);
     }
@@ -689,6 +759,20 @@ function App() {
                             {worker.bot.stats.completedOrders} soumises · $
                             {worker.bot.stats.earned.toFixed(4)}
                           </div>
+                          <div className="worker-net">
+                            {worker.networkMode === 'tor' ? (
+                              <span className="net-pill tor">
+                                Tor{worker.bot.torPort ? ` :${worker.bot.torPort}` : ' (auto)'}
+                              </span>
+                            ) : worker.networkMode === 'proxy' && worker.proxy?.server ? (
+                              <span className="net-pill proxied">Proxy: {worker.proxy.server}</span>
+                            ) : (
+                              <span className="net-pill">IP directe</span>
+                            )}
+                            {worker.bot.detectedIp && (
+                              <span className="net-ip">IP: {worker.bot.detectedIp}</span>
+                            )}
+                          </div>
                         </div>
 
                         <span className={`pill ${statusClass}`}>
@@ -713,6 +797,64 @@ function App() {
                             placeholder="@pseudo_instagram (optionnel)"
                             className="control"
                           />
+                          <div className="net-mode-row" role="group" aria-label="Mode réseau">
+                            {(
+                              [
+                                { id: 'direct', label: 'IP directe' },
+                                { id: 'tor', label: 'Tor (auto)' },
+                                { id: 'proxy', label: 'Proxy manuel' },
+                              ] as const
+                            ).map((opt) => (
+                              <button
+                                key={opt.id}
+                                type="button"
+                                onClick={() => setEditNetworkMode(opt.id)}
+                                className={`net-mode-btn ${editNetworkMode === opt.id ? 'active' : ''}`}
+                              >
+                                {opt.label}
+                              </button>
+                            ))}
+                          </div>
+                          {editNetworkMode === 'tor' && !torInstalled && (
+                            <div className="tor-warning">
+                              Tor non détecté. Linux : <code>sudo apt install -y tor</code> · Windows : téléchargez Tor Expert Bundle et renseignez <code>TOR_PATH</code> dans <code>server/.env</code> (voir README).
+                            </div>
+                          )}
+                          {editNetworkMode === 'tor' && torInstalled && (
+                            <div className="proxy-hint">
+                              Un circuit Tor isolé sera démarré automatiquement pour ce navigateur.
+                            </div>
+                          )}
+                          {editNetworkMode === 'proxy' && (
+                            <>
+                              <input
+                                type="text"
+                                value={editProxyServer}
+                                onChange={(e) => setEditProxyServer(e.target.value)}
+                                placeholder="Proxy : http://ip:port ou socks5://ip:port"
+                                className="control"
+                              />
+                              <div className="proxy-auth-row">
+                                <input
+                                  type="text"
+                                  value={editProxyUsername}
+                                  onChange={(e) => setEditProxyUsername(e.target.value)}
+                                  placeholder="Utilisateur proxy (opt.)"
+                                  className="control"
+                                />
+                                <input
+                                  type="password"
+                                  value={editProxyPassword}
+                                  onChange={(e) => setEditProxyPassword(e.target.value)}
+                                  placeholder="Mot de passe (opt.)"
+                                  className="control"
+                                />
+                              </div>
+                              <div className="proxy-hint">
+                                HTTP/HTTPS accepte identifiants ; SOCKS5 fonctionne sans mot de passe (ex. tunnel SSH).
+                              </div>
+                            </>
+                          )}
                           <div className="worker-actions">
                             <button
                               type="button"
@@ -742,6 +884,26 @@ function App() {
                           >
                             Connexion
                           </button>
+                          <button
+                            type="button"
+                            onClick={() => checkWorkerIp(worker)}
+                            disabled={loading}
+                            className="btn btn-secondary btn-sm"
+                            title="Tester l’adresse IP publique de ce navigateur"
+                          >
+                            Vérifier IP
+                          </button>
+                          {worker.networkMode === 'tor' && (
+                            <button
+                              type="button"
+                              onClick={() => rotateWorkerTorIp(worker)}
+                              disabled={loading}
+                              className="btn btn-secondary btn-sm"
+                              title="Obtenir une nouvelle IP de sortie Tor pour ce compte"
+                            >
+                              Nouvelle IP
+                            </button>
+                          )}
                           {worker.bot.running ? (
                             <button
                               type="button"
@@ -767,6 +929,12 @@ function App() {
                               setEditingWorkerId(worker.id);
                               setEditName(worker.name);
                               setEditTargetAccount(worker.targetAccount || '');
+                              setEditNetworkMode(
+                                worker.networkMode || (worker.proxy?.server ? 'proxy' : 'direct')
+                              );
+                              setEditProxyServer(worker.proxy?.server || '');
+                              setEditProxyUsername(worker.proxy?.username || '');
+                              setEditProxyPassword(worker.proxy?.password || '');
                             }}
                             disabled={worker.bot.running}
                             className="btn btn-secondary btn-sm"

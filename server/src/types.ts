@@ -34,6 +34,14 @@ export interface LogEntry {
   message: string;
 }
 
+export interface WorkerProxyConfig {
+  server: string;
+  username?: string;
+  password?: string;
+}
+
+export type WorkerNetworkMode = 'direct' | 'proxy' | 'tor';
+
 export interface BotState {
   running: boolean;
   stats: {
@@ -45,6 +53,8 @@ export interface BotState {
   lastActivity?: string;
   logs: LogEntry[];
   pausedReason?: string | null;
+  detectedIp?: string | null;
+  torPort?: number | null;
 }
 
 export interface WorkerProfile {
@@ -52,6 +62,8 @@ export interface WorkerProfile {
   name: string;
   targetAccount?: string;
   profileDirName: string;
+  networkMode?: WorkerNetworkMode;
+  proxy?: WorkerProxyConfig;
 }
 
 export interface WorkerState extends WorkerProfile {
@@ -61,4 +73,5 @@ export interface WorkerState extends WorkerProfile {
 export interface DashboardState {
   workers: WorkerState[];
   history: StatsSummary;
+  torInstalled: boolean;
 }

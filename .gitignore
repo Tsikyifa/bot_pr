@@ -17,6 +17,7 @@ server/.browser-profile
 server/.browser-profile-*
 server/.bot-stats.json
 server/.bot-workers.json
+server/.tor-data
 
 # Editor directories and files
 .vscode/*

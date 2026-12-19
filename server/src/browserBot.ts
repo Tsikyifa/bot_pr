@@ -1,7 +1,9 @@
+import fs from 'node:fs';
 import path from 'node:path';
 import { chromium, type BrowserContext, type Locator, type Page } from 'playwright-core';
 import type { StatsStore } from './statsStore.js';
-import type { BotState, BrowserBotConfig, LogEntry } from './types.js';
+import type { TorManager } from './torManager.js';
+import type { BotState, BrowserBotConfig, LogEntry, WorkerNetworkMode, WorkerProxyConfig } from './types.js';
 
 const PR_SOCIAL_TASKS_URL = 'https://pr.social/tasks?net=instagram';
 const INSTAGRAM_HOME_URL = 'https://www.instagram.com/';
@@ -15,7 +17,10 @@ export interface BrowserBotOptions {
   name: string;
   profileDirName: string;
   targetAccount?: string;
+  networkMode?: WorkerNetworkMode;
+  proxy?: WorkerProxyConfig;
   statsStore?: StatsStore;
+  torManager?: TorManager;
 }
 
 export class BrowserBot {
@@ -41,29 +46,70 @@ export class BrowserBot {
   private readonly workerId: string;
   private workerName: string;
   private targetAccount?: string;
+  private networkMode: WorkerNetworkMode;
+  private proxy?: WorkerProxyConfig;
+  private detectedIp: string | null = null;
   private readonly profileDir: string;
   private readonly executablePath: string;
   private readonly statsStore?: StatsStore;
+  private readonly torManager?: TorManager;
 
   constructor(options: BrowserBotOptions) {
     this.workerId = options.id;
     this.workerName = options.name;
     this.targetAccount = options.targetAccount?.replace(/^@/, '').trim() || undefined;
+    this.networkMode = options.networkMode || (options.proxy?.server ? 'proxy' : 'direct');
+    this.proxy = options.proxy ? { ...options.proxy } : undefined;
     this.statsStore = options.statsStore;
+    this.torManager = options.torManager;
     this.profileDir = path.resolve(process.cwd(), options.profileDirName);
-    // Cross-platform Chromium path
+    // Cross-platform Chromium / Chrome detection
     if (process.env.CHROME_PATH) {
       this.executablePath = process.env.CHROME_PATH;
     } else if (process.platform === 'win32') {
-      this.executablePath = 'C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe';
+      const localAppData = process.env.LOCALAPPDATA;
+      const winCandidates = [
+        'C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe',
+        'C:\\Program Files (x86)\\Google\\Chrome\\Application\\chrome.exe',
+        localAppData ? path.join(localAppData, 'Google', 'Chrome', 'Application', 'chrome.exe') : '',
+        'C:\\Program Files (x86)\\Microsoft\\Edge\\Application\\msedge.exe',
+        'C:\\Program Files\\Microsoft\\Edge\\Application\\msedge.exe',
+      ].filter(Boolean);
+      this.executablePath = winCandidates.find((p) => fs.existsSync(p)) || winCandidates[0];
     } else {
-      this.executablePath = '/usr/bin/chromium';
+      const linuxCandidates = ['/usr/bin/chromium', '/usr/bin/chromium-browser', '/usr/bin/google-chrome'];
+      this.executablePath = linuxCandidates.find((p) => fs.existsSync(p)) || '/usr/bin/chromium';
     }
   }
 
-  setWorkerInfo(name: string, targetAccount?: string): void {
+  async setWorkerInfo(
+    name: string,
+    targetAccount?: string,
+    proxy?: WorkerProxyConfig,
+    networkMode?: WorkerNetworkMode
+  ): Promise<void> {
     this.workerName = name;
     this.targetAccount = targetAccount?.replace(/^@/, '').trim() || undefined;
+
+    const prevMode = this.networkMode;
+    const prevProxy = JSON.stringify(this.proxy || null);
+    const nextMode: WorkerNetworkMode = networkMode || (proxy?.server ? 'proxy' : 'direct');
+    const nextProxy = JSON.stringify(proxy || null);
+
+    this.networkMode = nextMode;
+    this.proxy = proxy ? { ...proxy } : undefined;
+
+    if (prevMode !== nextMode || prevProxy !== nextProxy) {
+      this.detectedIp = null;
+      if (this.context) {
+        this.log('info', 'Configuration réseau modifiée, fermeture du navigateur pour appliquer le changement...');
+        await this.closeContext();
+      }
+      if (prevMode === 'tor' && nextMode !== 'tor') {
+        await this.torManager?.stopWorker(this.workerId);
+      }
+      this.emitState();
+    }
   }
 
   async closeContext(): Promise<void> {
@@ -106,7 +152,23 @@ export class BrowserBot {
       lastActivity: new Date().toISOString(),
       logs: this.logs,
       pausedReason: this.pausedReason,
+      detectedIp: this.detectedIp,
+      torPort: this.networkMode === 'tor' ? (this.torManager?.getSocksPort(this.workerId) ?? null) : null,
     };
+  }
+
+  private async resolveEffectiveProxy(): Promise<WorkerProxyConfig | undefined> {
+    if (this.networkMode === 'tor') {
+      if (!this.torManager) {
+        throw new Error('Gestionnaire Tor indisponible');
+      }
+      const socksPort = await this.torManager.ensureStarted(this.workerId, (msg) => this.log('info', msg));
+      return { server: `socks5://127.0.0.1:${socksPort}` };
+    }
+    if (this.networkMode === 'proxy' && this.proxy?.server) {
+      return this.proxy;
+    }
+    return undefined;
   }
 
   private async ensureContext(): Promise<BrowserContext> {
@@ -119,7 +181,11 @@ export class BrowserBot {
       }
     }
 
-    this.log('info', `Lancement de Chromium avec le profil persistant : ${this.profileDir}`);
+    const effectiveProxy = await this.resolveEffectiveProxy();
+    const proxyInfo = effectiveProxy?.server
+      ? ` | ${this.networkMode === 'tor' ? 'Tor' : 'Proxy'} : ${effectiveProxy.server}`
+      : ' | IP directe (sans proxy)';
+    this.log('info', `Lancement de Chromium (${this.profileDir})${proxyInfo}`);
     const headless = process.env.HEADLESS === 'true';
     const context = await chromium.launchPersistentContext(this.profileDir, {
       executablePath: this.executablePath,
@@ -129,6 +195,15 @@ export class BrowserBot {
         ...(!headless ? ['--start-maximized'] : []),
         '--disable-blink-features=AutomationControlled',
       ],
+      ...(effectiveProxy?.server
+        ? {
+            proxy: {
+              server: effectiveProxy.server,
+              ...(effectiveProxy.username ? { username: effectiveProxy.username } : {}),
+              ...(effectiveProxy.password ? { password: effectiveProxy.password } : {}),
+            },
+          }
+        : {}),
     });
 
     // Define __name to prevent errors from injected scripts
@@ -171,6 +246,40 @@ export class BrowserBot {
 
     await prPage.bringToFront();
     this.log('info', 'Navigateur ouvert. Connectez-vous à PR.Social et Instagram si nécessaire, puis démarrez le bot.');
+  }
+
+  async rotateTorIp(): Promise<string> {
+    if (this.networkMode !== 'tor' || !this.torManager) {
+      throw new Error('Ce compte n’est pas configuré en mode Tor');
+    }
+    await this.torManager.ensureStarted(this.workerId, (msg) => this.log('info', msg));
+    this.log('info', 'Demande d’un nouveau circuit / nouvelle IP Tor...');
+    await this.torManager.rotateIp(this.workerId);
+    return this.checkPublicIp();
+  }
+
+  async checkPublicIp(): Promise<string> {
+    const context = await this.ensureContext();
+    const page = await context.newPage();
+    try {
+      await page.goto('https://api.ipify.org?format=json', { waitUntil: 'domcontentloaded', timeout: 25000 });
+      const text = await page.locator('body').innerText();
+      const parsed = JSON.parse(text) as { ip?: string };
+      const ip = parsed.ip?.trim();
+      if (!ip) {
+        throw new Error('Réponse IP vide');
+      }
+      this.detectedIp = ip;
+      this.log('info', `Adresse IP publique du navigateur : ${ip}`);
+      this.emitState();
+      return ip;
+    } catch (error: unknown) {
+      const message = error instanceof Error ? error.message : String(error);
+      this.log('error', `Impossible de vérifier l’IP (${this.networkMode}) : ${message}`);
+      throw error;
+    } finally {
+      await page.close().catch(() => undefined);
+    }
   }
 
   async start(partialConfig?: Partial<BrowserBotConfig>): Promise<void> {
