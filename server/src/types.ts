@@ -1,0 +1,64 @@
+export interface PeriodStats {
+  tasks: number;
+  earned: number;
+}
+
+export interface DailyStatEntry {
+  date: string;
+  label: string;
+  tasks: number;
+  earned: number;
+}
+
+export interface StatsSummary {
+  today: PeriodStats;
+  week: PeriodStats;
+  month: PeriodStats;
+  allTime: PeriodStats;
+  last7Days: DailyStatEntry[];
+}
+
+export type BrowserTaskFilter = 'all' | 'follow' | 'like';
+
+export interface BrowserBotConfig {
+  taskFilter: BrowserTaskFilter;
+  minDelaySec: number;
+  maxDelaySec: number;
+  maxTasks: number;
+  targetAccount?: string;
+}
+
+export interface LogEntry {
+  timestamp: string;
+  level: 'info' | 'error' | 'warning' | 'success';
+  message: string;
+}
+
+export interface BotState {
+  running: boolean;
+  stats: {
+    totalOrders: number;
+    completedOrders: number;
+    earned: number;
+  };
+  history?: StatsSummary;
+  lastActivity?: string;
+  logs: LogEntry[];
+  pausedReason?: string | null;
+}
+
+export interface WorkerProfile {
+  id: string;
+  name: string;
+  targetAccount?: string;
+  profileDirName: string;
+}
+
+export interface WorkerState extends WorkerProfile {
+  bot: BotState;
+}
+
+export interface DashboardState {
+  workers: WorkerState[];
+  history: StatsSummary;
+}

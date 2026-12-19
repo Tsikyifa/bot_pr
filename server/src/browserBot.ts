@@ -1,0 +1,1422 @@
+import path from 'node:path';
+import { chromium, type BrowserContext, type Locator, type Page } from 'playwright-core';
+import type { StatsStore } from './statsStore.js';
+import type { BotState, BrowserBotConfig, LogEntry } from './types.js';
+
+const PR_SOCIAL_TASKS_URL = 'https://pr.social/tasks?net=instagram';
+const INSTAGRAM_HOME_URL = 'https://www.instagram.com/';
+const VERIFY_BUTTON_REGEX = /^(vérifier|verify|check\s+my\s+(follow|like)|check\s+(follow|like)|check$)/i;
+const CANCEL_PANEL_REGEX = /annuler la tâche|cancel task|cancel this task|yes, cancel it|oui, annuler|keep the task/i;
+
+type TaskOutcome = 'completed' | 'no_tasks' | 'cooldown' | 'taken' | 'retry' | 'stopped';
+
+export interface BrowserBotOptions {
+  id: string;
+  name: string;
+  profileDirName: string;
+  targetAccount?: string;
+  statsStore?: StatsStore;
+}
+
+export class BrowserBot {
+  private context: BrowserContext | null = null;
+  private running = false;
+  private config: BrowserBotConfig = {
+    taskFilter: 'all',
+    minDelaySec: 25,
+    maxDelaySec: 45,
+    maxTasks: 20,
+  };
+  private stats = {
+    totalOrders: 0,
+    completedOrders: 0,
+    earned: 0,
+  };
+  private logs: LogEntry[] = [];
+  private onStateChange?: (state: BotState) => void;
+  private abortController: AbortController | null = null;
+  private pausedReason: string | null = null;
+  private resumeResolver: (() => void) | null = null;
+  private recentlySkippedTasks: Map<string, number> = new Map();
+  private readonly workerId: string;
+  private workerName: string;
+  private targetAccount?: string;
+  private readonly profileDir: string;
+  private readonly executablePath: string;
+  private readonly statsStore?: StatsStore;
+
+  constructor(options: BrowserBotOptions) {
+    this.workerId = options.id;
+    this.workerName = options.name;
+    this.targetAccount = options.targetAccount?.replace(/^@/, '').trim() || undefined;
+    this.statsStore = options.statsStore;
+    this.profileDir = path.resolve(process.cwd(), options.profileDirName);
+    // Cross-platform Chromium path
+    if (process.env.CHROME_PATH) {
+      this.executablePath = process.env.CHROME_PATH;
+    } else if (process.platform === 'win32') {
+      this.executablePath = 'C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe';
+    } else {
+      this.executablePath = '/usr/bin/chromium';
+    }
+  }
+
+  setWorkerInfo(name: string, targetAccount?: string): void {
+    this.workerName = name;
+    this.targetAccount = targetAccount?.replace(/^@/, '').trim() || undefined;
+  }
+
+  async closeContext(): Promise<void> {
+    this.stop();
+    if (this.context) {
+      await this.context.close().catch(() => undefined);
+      this.context = null;
+    }
+  }
+
+  onStateUpdate(callback: (state: BotState) => void) {
+    this.onStateChange = callback;
+  }
+
+  private log(level: LogEntry['level'], message: string) {
+    const entry: LogEntry = {
+      timestamp: new Date().toISOString(),
+      level,
+      message,
+    };
+    this.logs.push(entry);
+    if (this.logs.length > 100) {
+      this.logs.shift();
+    }
+    this.emitState();
+    console.log(`[${this.workerName} (${this.workerId})][${level.toUpperCase()}] ${message}`);
+  }
+
+  private emitState() {
+    if (this.onStateChange) {
+      this.onStateChange(this.getState());
+    }
+  }
+
+  getState(): BotState {
+    return {
+      running: this.running,
+      stats: this.stats,
+      history: this.statsStore?.getSummary(),
+      lastActivity: new Date().toISOString(),
+      logs: this.logs,
+      pausedReason: this.pausedReason,
+    };
+  }
+
+  private async ensureContext(): Promise<BrowserContext> {
+    if (this.context) {
+      try {
+        this.context.pages();
+        return this.context;
+      } catch {
+        this.context = null;
+      }
+    }
+
+    this.log('info', `Lancement de Chromium avec le profil persistant : ${this.profileDir}`);
+    const headless = process.env.HEADLESS === 'true';
+    const context = await chromium.launchPersistentContext(this.profileDir, {
+      executablePath: this.executablePath,
+      headless,
+      viewport: null,
+      args: [
+        ...(!headless ? ['--start-maximized'] : []),
+        '--disable-blink-features=AutomationControlled',
+      ],
+    });
+
+    // Define __name to prevent errors from injected scripts
+    await context.addInitScript(() => {
+      const win = window as unknown as Record<string, unknown>;
+      if (typeof win.__name === 'undefined') {
+        win.__name = (fn: (...args: unknown[]) => unknown, name: string) => {
+          Object.defineProperty(fn, 'name', { value: name, configurable: true });
+          return fn;
+        };
+      }
+    });
+
+    context.on('close', () => {
+      this.context = null;
+      if (this.running) {
+        this.log('warning', 'La fenêtre Chromium a été fermée, arrêt du bot');
+        this.stop();
+      }
+    });
+
+    this.context = context;
+    return context;
+  }
+
+  async openForLogin(): Promise<void> {
+    const context = await this.ensureContext();
+    const pages = context.pages();
+    const prPage = pages[0] || (await context.newPage());
+
+    if (!prPage.url().includes('pr.social')) {
+      await prPage.goto(PR_SOCIAL_TASKS_URL, { waitUntil: 'domcontentloaded' });
+    }
+
+    const hasInstagramTab = pages.some((p) => p.url().includes('instagram.com'));
+    if (!hasInstagramTab) {
+      const igPage = await context.newPage();
+      await igPage.goto(INSTAGRAM_HOME_URL, { waitUntil: 'domcontentloaded' });
+    }
+
+    await prPage.bringToFront();
+    this.log('info', 'Navigateur ouvert. Connectez-vous à PR.Social et Instagram si nécessaire, puis démarrez le bot.');
+  }
+
+  async start(partialConfig?: Partial<BrowserBotConfig>): Promise<void> {
+    if (this.running) {
+      this.log('warning', 'Le bot est déjà en cours d’exécution');
+      return;
+    }
+
+    const minDelay = Math.max(5, Number(partialConfig?.minDelaySec ?? 25));
+    const maxDelay = Math.max(minDelay, Number(partialConfig?.maxDelaySec ?? 45));
+    const maxTasks = Math.max(1, Number(partialConfig?.maxTasks ?? 20));
+    const taskFilter = partialConfig?.taskFilter ?? 'all';
+    const targetAccount = partialConfig?.targetAccount?.replace(/^@/, '').trim() || this.targetAccount;
+
+    this.config = {
+      taskFilter,
+      minDelaySec: minDelay,
+      maxDelaySec: maxDelay,
+      maxTasks,
+      targetAccount,
+    };
+
+    this.abortController = new AbortController();
+    this.pausedReason = null;
+    this.resumeResolver = null;
+    this.recentlySkippedTasks.clear();
+    this.running = true;
+
+    this.log(
+      'info',
+      `Démarrage du bot (filtre : ${taskFilter}, délai : ${minDelay}-${maxDelay}s, max : ${maxTasks} tâches)`
+    );
+    this.emitState();
+
+    void this.runLoop();
+  }
+
+  stop(): void {
+    this.running = false;
+    this.pausedReason = null;
+    if (this.resumeResolver) {
+      const resolve = this.resumeResolver;
+      this.resumeResolver = null;
+      resolve();
+    }
+    this.abortController?.abort();
+    this.log('info', 'Bot arrêté');
+    this.emitState();
+  }
+
+  resume(): boolean {
+    if (!this.pausedReason || !this.resumeResolver) {
+      return false;
+    }
+
+    this.log('info', 'Reprise du bot...');
+    this.pausedReason = null;
+    const resolve = this.resumeResolver;
+    this.resumeResolver = null;
+    this.emitState();
+    resolve();
+    return true;
+  }
+
+  private async waitForUserResume(reason: string): Promise<boolean> {
+    this.log('warning', reason);
+    this.pausedReason = reason;
+    this.emitState();
+
+    await new Promise<void>((resolve) => {
+      this.resumeResolver = resolve;
+    });
+
+    return this.running;
+  }
+
+  private async runLoop(): Promise<void> {
+    try {
+      const context = await this.ensureContext();
+      const prPage = await this.getOrCreatePrPage(context);
+      let completedThisSession = 0;
+
+      while (this.running) {
+        if (completedThisSession >= this.config.maxTasks) {
+          this.log('success', `Limite de session atteinte (${this.config.maxTasks} tâches effectuées). Arrêt automatique.`);
+          this.stop();
+          break;
+        }
+
+        try {
+          const outcome = await this.processNextTask(prPage);
+          if (!this.running || outcome === 'stopped') {
+            break;
+          }
+
+          if (outcome === 'completed') {
+            completedThisSession++;
+            const delayMs = this.randomBetween(this.config.minDelaySec * 1000, this.config.maxDelaySec * 1000);
+            this.log('info', `Pause de ${Math.round(delayMs / 1000)}s avant la tâche suivante...`);
+            await this.sleep(delayMs);
+          } else if (outcome === 'taken') {
+            await this.sleep(80);
+          } else if (outcome === 'cooldown') {
+            await this.sleep(500);
+          } else if (outcome === 'no_tasks') {
+            await this.sleep(30000);
+          } else {
+            await this.sleep(5000);
+          }
+        } catch (error: unknown) {
+          const message = error instanceof Error ? error.message : String(error);
+          this.log('error', `Erreur dans la boucle navigateur : ${message}`);
+          await this.sleep(10000);
+        }
+      }
+    } catch (error: unknown) {
+      const message = error instanceof Error ? error.message : String(error);
+      this.log('error', `Impossible de lancer le bot navigateur : ${message}`);
+      this.stop();
+    }
+  }
+
+  private async getOrCreatePrPage(context: BrowserContext): Promise<Page> {
+    const existing = context.pages().find((p) => p.url().includes('pr.social'));
+    if (existing) {
+      return existing;
+    }
+    const page = context.pages()[0] || (await context.newPage());
+    await page.goto(PR_SOCIAL_TASKS_URL, { waitUntil: 'domcontentloaded' });
+    return page;
+  }
+
+  private async processNextTask(prPage: Page): Promise<TaskOutcome> {
+    await prPage.bringToFront();
+
+    if (!prPage.url().includes('pr.social/tasks')) {
+      await prPage.goto(PR_SOCIAL_TASKS_URL, { waitUntil: 'domcontentloaded' });
+      await this.sleep(2000);
+    } else {
+      await this.sleep(100);
+    }
+
+    if (!this.running) return 'stopped';
+
+    // Check login / security challenge on PR.Social
+    if (await this.isPrSocialLoginRequired(prPage)) {
+      const resumed = await this.waitForUserResume(
+        'Connexion à PR.Social requise. Connectez-vous dans la fenêtre Chromium, puis cliquez sur « Reprendre le bot ».'
+      );
+      return resumed ? 'retry' : 'stopped';
+    }
+
+    if (await this.hasSecurityChallenge(prPage)) {
+      const resumed = await this.waitForUserResume(
+        'Vérification de sécurité / CAPTCHA détecté sur PR.Social. Résolvez-le dans Chromium, puis cliquez sur « Reprendre le bot ».'
+      );
+      return resumed ? 'retry' : 'stopped';
+    }
+
+    if (this.config.targetAccount) {
+      await this.ensureTargetInstagramAccount(prPage, this.config.targetAccount);
+    }
+
+    // Check if a task is already "En cours" / "In progress" (Check my follow / Verify button already visible)
+    const verifyBtn = prPage.locator('button', { hasText: VERIFY_BUTTON_REGEX }).first();
+    let taskAction: 'follow' | 'like';
+    let reward: number;
+    let currentTaskKey: string;
+
+    if (await verifyBtn.isVisible().catch(() => false)) {
+      this.log('info', 'Tâche déjà en cours détectée sur PR.Social, reprise...');
+      const panelText = await this.getRightPanelText(prPage);
+      taskAction = this.detectTaskAction(panelText);
+      reward = this.parseReward(panelText);
+      currentTaskKey = this.extractTaskKey(panelText);
+
+      if (await this.isScreenshotRequired(prPage)) {
+        this.log('warning', `La tâche active ${currentTaskKey} demande une capture d’écran, annulation et passage...`);
+        this.markTaskSkipped(currentTaskKey, 15 * 60_000);
+        await this.cancelCurrentTask(prPage);
+        return 'taken';
+      }
+    } else {
+      if (await this.clickNextTaskIfVisible(prPage)) {
+        this.log('info', 'Panneau précédent fermé via « Next task »');
+      }
+
+      const selected = await this.findBestMatchingTask(prPage);
+      if (!selected) {
+        const cooldownMs = await this.detectCooldownWaitMs(prPage);
+        if (cooldownMs !== null) {
+          const waitSec = Math.ceil(cooldownMs / 1000);
+          this.log(
+            'warning',
+            `Pause horaire PR.Social active (« A break to keep your accounts safe »). Attente de ${waitSec}s (~${Math.ceil(waitSec / 60)} min)...`
+          );
+          await this.sleep(cooldownMs);
+          if (this.running) {
+            await prPage.reload({ waitUntil: 'domcontentloaded' }).catch(() => undefined);
+          }
+          return this.running ? 'cooldown' : 'stopped';
+        }
+
+        this.log('info', 'Aucune tâche Instagram correspondante disponible. Rafraîchissement dans 30s...');
+        await prPage.reload({ waitUntil: 'domcontentloaded' }).catch(() => undefined);
+        return 'no_tasks';
+      }
+
+      const taskCard = selected.locator;
+      const cardText = selected.text;
+      taskAction = this.detectTaskAction(cardText);
+      reward = selected.reward;
+      currentTaskKey = selected.taskKey;
+
+      const placesInfo = selected.placesLeft > 0 ? ` (${selected.placesLeft} places)` : '';
+      this.log('info', `Sélection prioritaire${placesInfo} : ${cardText.slice(0, 90)}`);
+      await taskCard.scrollIntoViewIfNeeded({ timeout: 2500 }).catch(() => undefined);
+      await taskCard.click({ timeout: 3000 });
+
+      const startBtn = prPage.locator('button', { hasText: /^(commencer|start)\b/i }).first();
+      const panelState = await this.waitForStartOrTaken(prPage, startBtn);
+      if (panelState === 'taken') {
+        await this.handleTaskTaken(prPage, currentTaskKey);
+        return 'taken';
+      }
+      if (panelState === 'timeout') {
+        this.log('warning', 'Bouton « Commencer / Start » introuvable, nouvelle tentative...');
+        this.markTaskSkipped(currentTaskKey);
+        return 'retry';
+      }
+
+      if (await this.isScreenshotRequired(prPage)) {
+        this.log('info', `La tâche ${currentTaskKey} demande une capture d’écran, ignorée.`);
+        this.markTaskSkipped(currentTaskKey, 15 * 60_000);
+        return 'taken';
+      }
+
+      const startText = await startBtn.innerText().catch(() => '');
+      if (reward === 0) {
+        reward = this.parseReward(startText);
+      }
+
+      this.stats.totalOrders++;
+      this.emitState();
+
+      await startBtn.click({ timeout: 3000 });
+      this.log('info', 'Clic sur Commencer/Start, attente du lien Instagram...');
+      await this.sleep(150);
+
+      if (await this.isTaskTaken(prPage)) {
+        await this.handleTaskTaken(prPage, currentTaskKey);
+        return 'taken';
+      }
+
+      if (await this.isScreenshotRequired(prPage)) {
+        this.log('warning', `La tâche ${currentTaskKey} demande une capture d’écran après Start, annulation...`);
+        this.markTaskSkipped(currentTaskKey, 15 * 60_000);
+        await this.cancelCurrentTask(prPage);
+        return 'taken';
+      }
+    }
+
+    // Click the Instagram link/arrow on PR.Social to open Instagram in a new tab
+    const openResult = await this.openInstagramFromPrSocial(prPage);
+    if (openResult.status === 'taken') {
+      await this.handleTaskTaken(prPage, currentTaskKey);
+      return 'taken';
+    }
+    if (openResult.status === 'stopped') {
+      return 'stopped';
+    }
+    if (openResult.status === 'not_found' || !openResult.page) {
+      this.log('warning', 'Impossible d’ouvrir le lien Instagram depuis PR.Social, annulation de la tâche...');
+      this.markTaskSkipped(currentTaskKey);
+      await this.cancelCurrentTask(prPage);
+      return 'retry';
+    }
+
+    const igUrl = openResult.url || openResult.page.url();
+    if (igUrl) {
+      currentTaskKey = this.extractTaskKey(igUrl) || currentTaskKey;
+    }
+    this.log('info', `Onglet Instagram ouvert (${taskAction === 'follow' ? 'abonnement' : 'like'}) : ${igUrl}`);
+
+    const igResult = await this.performInstagramActionInTab(openResult.page, taskAction);
+    if (igResult === 'stopped') {
+      return 'stopped';
+    }
+    if (igResult === 'paused') {
+      return 'retry';
+    }
+    if (igResult === 'unavailable' || igResult === 'failed') {
+      this.markTaskSkipped(currentTaskKey);
+      await this.cancelCurrentTask(prPage, igResult === 'unavailable');
+      return 'retry';
+    }
+
+    // Back to PR.Social and click Check my follow / Verify
+    await prPage.bringToFront();
+    await this.sleep(this.randomBetween(1500, 3000));
+
+    const verifyButton = prPage.locator('button', { hasText: VERIFY_BUTTON_REGEX }).first();
+    if (!(await verifyButton.isVisible().catch(() => false))) {
+      if (await this.isTaskTaken(prPage)) {
+        await this.handleTaskTaken(prPage, currentTaskKey);
+        return 'taken';
+      }
+      this.log('warning', 'Bouton de vérification non visible sur PR.Social');
+      return 'retry';
+    }
+
+    const verifyLabel = (await verifyButton.innerText().catch(() => 'Vérifier')).trim();
+    this.log('info', `Clic sur « ${verifyLabel} » sur PR.Social...`);
+    await verifyButton.click();
+
+    const verified = await this.waitForVerificationResult(prPage);
+    if (verified) {
+      this.stats.completedOrders++;
+      if (reward > 0) {
+        this.stats.earned += reward;
+      }
+      this.statsStore?.recordTask(reward, 1);
+      this.log('success', `Tâche soumise / vérifiée (+$${reward.toFixed(4)})`);
+      this.emitState();
+
+      if (await this.clickNextTaskIfVisible(prPage)) {
+        this.log('info', 'Clic sur « Next task »');
+      }
+
+      return 'completed';
+    }
+
+    this.log('warning', 'PR.Social n’a pas validé la tâche, annulation...');
+    this.markTaskSkipped(currentTaskKey);
+    await this.cancelCurrentTask(prPage);
+    return 'retry';
+  }
+
+  private async ensureTargetInstagramAccount(prPage: Page, targetAccount: string): Promise<void> {
+    const cleanTarget = targetAccount.replace(/^@/, '').trim().toLowerCase();
+    if (!cleanTarget) return;
+
+    const alreadySelected = await prPage
+      .evaluate((target) => {
+        const text = (document.body.innerText || '').toLowerCase();
+        return text.includes(`tâches · @${target}`) || text.includes(`tasks · @${target}`);
+      }, cleanTarget)
+      .catch(() => false);
+
+    if (alreadySelected) {
+      return;
+    }
+
+    // Try clicking an account selector / handle in the middle header or sidebar if available
+    const switched = await prPage
+      .evaluate((target) => {
+        const targetRegex = new RegExp(`^@?${target.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}$`, 'i');
+        const candidates = Array.from(
+          document.querySelectorAll<HTMLElement>('button, a, [role="button"], [role="option"], li, div')
+        );
+        for (const el of candidates) {
+          const rect = el.getBoundingClientRect();
+          if (rect.width <= 0 || rect.height <= 0 || rect.height > 60) continue;
+          const text = (el.innerText || '').replace(/\s+/g, ' ').trim();
+          if (targetRegex.test(text)) {
+            el.click();
+            return true;
+          }
+        }
+        return false;
+      }, cleanTarget)
+      .catch(() => false);
+
+    if (switched) {
+      this.log('info', `Compte Instagram cible basculé vers @${cleanTarget}`);
+      await this.sleep(600);
+    }
+  }
+
+  private async isPrSocialLoginRequired(page: Page): Promise<boolean> {
+    const url = page.url().toLowerCase();
+    if (url.includes('/login') || url.includes('/signin') || url.includes('/auth')) {
+      return true;
+    }
+    const passwordInput = page.locator('input[type="password"]').first();
+    return passwordInput.isVisible().catch(() => false);
+  }
+
+  private async hasSecurityChallenge(page: Page): Promise<boolean> {
+    const challengeSelectors = [
+      'iframe[src*="challenges.cloudflare.com"]',
+      'iframe[src*="recaptcha"]',
+      'iframe[src*="hcaptcha"]',
+      '#challenge-running',
+    ];
+    for (const sel of challengeSelectors) {
+      if (await page.locator(sel).first().isVisible().catch(() => false)) {
+        return true;
+      }
+    }
+    const bodyText = await page.locator('body').innerText().catch(() => '');
+    return /verify you are human|vérifier que vous êtes humain|checking your browser/i.test(bodyText);
+  }
+
+  private pruneSkippedTasks(): void {
+    const now = Date.now();
+    for (const [key, expiresAt] of this.recentlySkippedTasks.entries()) {
+      if (expiresAt <= now) {
+        this.recentlySkippedTasks.delete(key);
+      }
+    }
+  }
+
+  private extractTaskKey(text: string): string {
+    const handleMatch = text.match(/@[A-Za-z0-9._]+/);
+    if (handleMatch) {
+      return handleMatch[0].toLowerCase();
+    }
+    const urlMatch = text.match(/instagram\.com\/([A-Za-z0-9._]+)/i);
+    if (urlMatch && !['p', 'reel', 'reels', 'stories', 'explore', 'accounts'].includes(urlMatch[1].toLowerCase())) {
+      return `@${urlMatch[1].toLowerCase()}`;
+    }
+    return text.replace(/\s+/g, ' ').trim().slice(0, 80).toLowerCase();
+  }
+
+  private markTaskSkipped(taskKey: string, durationMs = 120_000): void {
+    if (taskKey) {
+      this.recentlySkippedTasks.set(taskKey, Date.now() + durationMs);
+    }
+  }
+
+  private async isScreenshotRequired(prPage: Page): Promise<boolean> {
+    const fileInputCount = await prPage.locator('input[type="file"]').count().catch(() => 0);
+    if (fileInputCount > 0) {
+      return true;
+    }
+
+    const panelText = await this.getRightPanelText(prPage);
+    if (!panelText) {
+      return false;
+    }
+
+    if (
+      /no screenshot is needed|aucune capture d'écran n'est nécessaire|aucune capture n'est nécessaire|we check it by ourselves|nous vérifions nous-mêmes/i.test(
+        panelText
+      )
+    ) {
+      return false;
+    }
+
+    return /screenshot|capture d'écran|capture d’écran|upload.*image|attach.*photo|joindre.*capture|envoyer.*capture/i.test(
+      panelText
+    );
+  }
+
+  private async detectCooldownWaitMs(prPage: Page): Promise<number | null> {
+    const bodyText = await prPage.locator('body').innerText().catch(() => '');
+    if (
+      !/a break to keep your accounts safe|une pause pour protéger vos comptes|hourly limit reached|limite horaire atteinte/i.test(
+        bodyText
+      )
+    ) {
+      return null;
+    }
+
+    // Focus near the Instagram cooldown section if present
+    const sectionMatch = bodyText.match(/(?:hourly limit reached|limite horaire atteinte|a break to keep your accounts safe)[\s\S]{0,200}/i);
+    const snippet = sectionMatch ? sectionMatch[0] : bodyText;
+
+    // Match formats like "1 h 10 min", "5 min", "45 s", "04:59"
+    const hmMatch = snippet.match(/(\d+)\s*h(?:\s*(\d+)\s*min)?/i);
+    if (hmMatch) {
+      const hours = Number.parseInt(hmMatch[1], 10);
+      const mins = hmMatch[2] ? Number.parseInt(hmMatch[2], 10) : 0;
+      const ms = (hours * 3600 + mins * 60) * 1000 + 10_000;
+      return Math.min(Math.max(ms, 30_000), 65 * 60_000);
+    }
+
+    const minMatch = snippet.match(/(\d+)\s*min/i);
+    if (minMatch) {
+      const mins = Number.parseInt(minMatch[1], 10);
+      const ms = mins * 60_000 + 10_000;
+      return Math.min(Math.max(ms, 30_000), 65 * 60_000);
+    }
+
+    const mmssMatch = snippet.match(/\b(\d{1,2}):(\d{2})\b/);
+    if (mmssMatch) {
+      const mins = Number.parseInt(mmssMatch[1], 10);
+      const secs = Number.parseInt(mmssMatch[2], 10);
+      const ms = (mins * 60 + secs) * 1000 + 5_000;
+      return Math.min(Math.max(ms, 15_000), 65 * 60_000);
+    }
+
+    const secMatch = snippet.match(/(\d+)\s*s(?:ec)?\b/i);
+    if (secMatch) {
+      const secs = Number.parseInt(secMatch[1], 10);
+      return Math.min(Math.max(secs * 1000 + 5_000, 15_000), 65 * 60_000);
+    }
+
+    return 120_000; // Default 2 min fallback
+  }
+
+  private async clickNextTaskIfVisible(prPage: Page): Promise<boolean> {
+    const clicked = await prPage
+      .evaluate(() => {
+        const nextRegex = /^(next task|tâche suivante)/i;
+        const buttons = Array.from(
+          document.querySelectorAll<HTMLElement>('button, a, [role="button"]')
+        );
+        for (const btn of buttons) {
+          const rect = btn.getBoundingClientRect();
+          if (rect.width <= 0 || rect.height <= 0) continue;
+          const text = (btn.innerText || '').replace(/\s+/g, ' ').trim();
+          if (nextRegex.test(text)) {
+            btn.click();
+            return true;
+          }
+        }
+        return false;
+      })
+      .catch(() => false);
+
+    if (clicked) {
+      await this.sleep(150);
+      return true;
+    }
+    return false;
+  }
+
+  private async isTaskTaken(prPage: Page): Promise<boolean> {
+    return prPage
+      .evaluate(() => {
+        const takenRegex =
+          /all places are taken|toutes les places sont prises|someone took the last place|quelqu['’]un a pris la dernière place/i;
+        const rightHalfText = Array.from(document.querySelectorAll<HTMLElement>('div, p, span, section'))
+          .filter((el) => {
+            const rect = el.getBoundingClientRect();
+            return rect.width > 0 && rect.height > 0 && rect.left >= window.innerWidth * 0.45;
+          })
+          .map((el) => el.innerText || '')
+          .join('\n');
+        return takenRegex.test(rightHalfText);
+      })
+      .catch(() => false);
+  }
+
+  private async waitForStartOrTaken(
+    prPage: Page,
+    startBtn: Locator
+  ): Promise<'start' | 'taken' | 'timeout'> {
+    const deadline = Date.now() + 4500;
+    while (Date.now() < deadline && this.running) {
+      const quickState = await prPage
+        .evaluate(() => {
+          const takenRegex =
+            /all places are taken|toutes les places sont prises|someone took the last place|quelqu['’]un a pris la dernière place/i;
+          const startRegex = /^(commencer|start)\b/i;
+
+          const rightNodes = Array.from(document.querySelectorAll<HTMLElement>('div, p, span, section')).filter(
+            (el) => {
+              const rect = el.getBoundingClientRect();
+              return rect.width > 0 && rect.height > 0 && rect.left >= window.innerWidth * 0.45;
+            }
+          );
+
+          for (const el of rightNodes) {
+            if (takenRegex.test(el.innerText || '')) {
+              return 'taken' as const;
+            }
+          }
+
+          const buttons = Array.from(document.querySelectorAll<HTMLElement>('button'));
+          for (const btn of buttons) {
+            const rect = btn.getBoundingClientRect();
+            if (rect.width <= 0 || rect.height <= 0) continue;
+            const text = (btn.innerText || '').replace(/\s+/g, ' ').trim();
+            if (startRegex.test(text)) {
+              return 'start' as const;
+            }
+          }
+
+          return 'pending' as const;
+        })
+        .catch(() => 'pending' as const);
+
+      if (quickState === 'taken') return 'taken';
+      if (quickState === 'start' && (await startBtn.isVisible().catch(() => false))) return 'start';
+
+      await this.sleep(100);
+    }
+    return (await this.isTaskTaken(prPage)) ? 'taken' : 'timeout';
+  }
+
+  private async handleTaskTaken(prPage: Page, taskKey: string): Promise<void> {
+    this.markTaskSkipped(taskKey);
+    this.log('info', `Tâche ${taskKey || ''} déjà prise (« All places are taken »), passage à la suivante...`.trim());
+    await this.clickNextTaskIfVisible(prPage);
+  }
+
+  private async findBestMatchingTask(
+    prPage: Page
+  ): Promise<{ locator: Locator; text: string; placesLeft: number; reward: number; taskKey: string } | null> {
+    this.pruneSkippedTasks();
+
+    const skippedKeys = Array.from(this.recentlySkippedTasks.keys());
+    const filterMode = this.config.taskFilter;
+
+    const picked = await prPage.evaluate(
+      ({ filter, skipped }: { filter: BrowserBotConfig['taskFilter']; skipped: string[] }) => {
+        const prev = document.querySelectorAll('[data-prbot-pick]');
+        prev.forEach((el) => el.removeAttribute('data-prbot-pick'));
+
+        const patterns: Record<BrowserBotConfig['taskFilter'], RegExp> = {
+          all: /(Abonnement sur Instagram|Follow on Instagram|Like sur Instagram|J['’]aime sur Instagram|Like on Instagram)/i,
+          follow: /(Abonnement sur Instagram|Follow on Instagram)/i,
+          like: /(Like sur Instagram|J['’]aime sur Instagram|Like on Instagram)/i,
+        };
+        const taskRegex = patterns[filter];
+        const excludeRegex =
+          /commencer|\bstart\b|vérifier|\bverify\b|check my (follow|like)|annuler la tâche|cancel task|cancel this task|yes, cancel it|fin de la liste|end of list|next task|tâche suivante|all places are taken|toutes les places sont prises|places left|places restantes|\breward\b|récompense/i;
+
+        const extractKey = (raw: string): string => {
+          const handleMatch = raw.match(/@[A-Za-z0-9._]+/);
+          if (handleMatch) return handleMatch[0].toLowerCase();
+          return raw.replace(/\s+/g, ' ').trim().slice(0, 80).toLowerCase();
+        };
+
+        const parsePlaces = (raw: string): number => {
+          const colonMatch = raw.match(/places?\s*:\s*([\d.,\s]+)/i);
+          if (colonMatch) {
+            const num = Number.parseInt(colonMatch[1].replace(/\D/g, ''), 10);
+            if (!Number.isNaN(num)) return num;
+          }
+          const leftMatch = raw.match(/(\d[\d.,\s]*)\s*(?:left|places?\b|restantes?)/i);
+          if (leftMatch) {
+            const num = Number.parseInt(leftMatch[1].replace(/\D/g, ''), 10);
+            if (!Number.isNaN(num)) return num;
+          }
+          return 0;
+        };
+
+        const parsePrice = (raw: string): number => {
+          const m = raw.match(/\$\s*([0-9]+(?:\.[0-9]+)?)/);
+          return m ? Number.parseFloat(m[1]) : 0;
+        };
+
+        const allElements = Array.from(
+          document.querySelectorAll<HTMLElement>('button, a, [role="button"], li, div')
+        );
+
+        const rawMatches: HTMLElement[] = [];
+        for (const el of allElements) {
+          const rect = el.getBoundingClientRect();
+          if (rect.width <= 0 || rect.height <= 0) continue;
+          if (rect.width > 650 || rect.height > 160) continue;
+          if (rect.left > window.innerWidth * 0.68) continue;
+
+          const text = (el.innerText || '').replace(/\s+/g, ' ').trim();
+          if (!text || text.length > 220) continue;
+          if (!taskRegex.test(text) || !/\$\s*\d+\.\d+/.test(text)) continue;
+          if (excludeRegex.test(text)) continue;
+
+          rawMatches.push(el);
+        }
+
+        // Keep only innermost elements (not containing another matched element)
+        const innermost = rawMatches.filter(
+          (el) => !rawMatches.some((other) => other !== el && el.contains(other))
+        );
+
+        const candidates = innermost
+          .map((el) => {
+            const text = (el.innerText || '').replace(/\s+/g, ' ').trim();
+            const taskKey = extractKey(text);
+            return {
+              el,
+              text,
+              taskKey,
+              placesLeft: parsePlaces(text),
+              reward: parsePrice(text),
+            };
+          })
+          .filter((item) => !skipped.includes(item.taskKey));
+
+        if (candidates.length === 0) {
+          return null;
+        }
+
+        candidates.sort((a, b) => {
+          if (b.placesLeft !== a.placesLeft) {
+            return b.placesLeft - a.placesLeft;
+          }
+          return b.reward - a.reward;
+        });
+
+        const best = candidates[0];
+        best.el.setAttribute('data-prbot-pick', '1');
+        return {
+          text: best.text,
+          placesLeft: best.placesLeft,
+          reward: best.reward,
+          taskKey: best.taskKey,
+        };
+      },
+      { filter: filterMode, skipped: skippedKeys }
+    );
+
+    if (!picked) {
+      return null;
+    }
+
+    return {
+      locator: prPage.locator('[data-prbot-pick="1"]').first(),
+      ...picked,
+    };
+  }
+
+  private async getRightPanelText(prPage: Page): Promise<string> {
+    const panel = prPage
+      .locator('div')
+      .filter({
+        has: prPage.locator('button', {
+          hasText: /^(vérifier|verify|check\s+my\s+(follow|like)|commencer|start)\b/i,
+        }),
+      })
+      .filter({ hasText: /reward|récompense|account|compte/i })
+      .last();
+    return panel.innerText().catch(() => '');
+  }
+
+  private detectTaskAction(text: string): 'follow' | 'like' {
+    if (
+      /^(?:like|j['’]aime)\b/i.test(text.trim()) ||
+      /\b(like\s+(?:on|sur)\s+instagram|j['’]aime\s+sur\s+instagram|check\s+my\s+like|confirm\s+your\s+like|open\s+the\s+post\s+and\s+like)\b/i.test(
+        text
+      )
+    ) {
+      return 'like';
+    }
+    return 'follow';
+  }
+
+  private parseReward(text: string): number {
+    const match = text.match(/\$\s*([0-9]+(?:\.[0-9]+)?)/);
+    return match ? Number.parseFloat(match[1]) : 0;
+  }
+
+  private async findInstagramLinkLocator(prPage: Page): Promise<{ locator: Locator; href: string | null } | null> {
+    const viewportWidth = prPage.viewportSize()?.width ?? 1280;
+
+    // 1. Check visible <a href*="instagram.com"> links, preferring the rightmost one (task detail panel)
+    const links = prPage.locator('a[href*="instagram.com"]');
+    const count = await links.count().catch(() => 0);
+    let bestLink: { index: number; href: string; x: number } | null = null;
+
+    for (let i = 0; i < count; i++) {
+      const link = links.nth(i);
+      if (!(await link.isVisible().catch(() => false))) continue;
+      const href = await link.getAttribute('href').catch(() => null);
+      if (!href || !/instagram\.com\/[^/?#]+/i.test(href) || /pr\.?social/i.test(href)) continue;
+
+      const box = await link.boundingBox().catch(() => null);
+      const x = box?.x ?? 0;
+      if (!bestLink || x > bestLink.x) {
+        bestLink = { index: i, href, x };
+      }
+    }
+
+    if (bestLink) {
+      return {
+        locator: links.nth(bestLink.index),
+        href: bestLink.href.startsWith('http') ? bestLink.href : `https://${bestLink.href.replace(/^\/+/, '')}`,
+      };
+    }
+
+    // 2. Fallback: find a clickable arrow button/link inside the right-hand "Open the profile..." / "www.instagram..." box
+    const openSection = prPage
+      .locator('div')
+      .filter({ hasText: /open the profile|ouvrez le profil|open the post|ouvrez la publication/i })
+      .last();
+    const clickables = openSection.locator('a, button, [role="button"]');
+    const clickableCount = await clickables.count().catch(() => 0);
+    for (let i = 0; i < clickableCount; i++) {
+      const el = clickables.nth(i);
+      if (!(await el.isVisible().catch(() => false))) continue;
+      const box = await el.boundingBox().catch(() => null);
+      if (box && box.x >= viewportWidth * 0.4) {
+        const href = await el.getAttribute('href').catch(() => null);
+        return { locator: el, href };
+      }
+    }
+
+    return null;
+  }
+
+  private async openInstagramFromPrSocial(
+    prPage: Page
+  ): Promise<{ status: 'opened' | 'taken' | 'not_found' | 'stopped'; page?: Page; url?: string }> {
+    if (!this.context) return { status: 'stopped' };
+
+    const deadline = Date.now() + 10000;
+    while (Date.now() < deadline && this.running) {
+      if (await this.isTaskTaken(prPage)) {
+        return { status: 'taken' };
+      }
+
+      const target = await this.findInstagramLinkLocator(prPage);
+      if (target) {
+        this.log('info', `Clic sur le lien Instagram PR.Social${target.href ? ` (${target.href})` : ''}...`);
+
+        const popupPromise = this.context.waitForEvent('page', { timeout: 6000 }).catch(() => null);
+        await target.locator.click();
+        const popupPage = await popupPromise;
+
+        if (popupPage) {
+          return { status: 'opened', page: popupPage, url: target.href ?? popupPage.url() };
+        }
+
+        // If clicking opened Instagram in the same tab, navigate back and open in a new tab
+        if (prPage.url().includes('instagram.com')) {
+          const currentIgUrl = prPage.url();
+          await prPage.goBack({ waitUntil: 'domcontentloaded' }).catch(() => undefined);
+          const igPage = await this.context.newPage();
+          await igPage.goto(currentIgUrl, { waitUntil: 'domcontentloaded', timeout: 30000 });
+          return { status: 'opened', page: igPage, url: currentIgUrl };
+        }
+
+        // Fallback if click didn't open a popup but we have the href
+        if (target.href) {
+          const igPage = await this.context.newPage();
+          await igPage.goto(target.href, { waitUntil: 'domcontentloaded', timeout: 30000 });
+          return { status: 'opened', page: igPage, url: target.href };
+        }
+      }
+
+      await this.sleep(120);
+    }
+
+    return this.running ? { status: 'not_found' } : { status: 'stopped' };
+  }
+
+  private async performInstagramActionInTab(
+    igPage: Page,
+    action: 'follow' | 'like'
+  ): Promise<'ok' | 'unavailable' | 'failed' | 'paused' | 'stopped'> {
+    try {
+      await igPage.bringToFront();
+      await igPage.waitForLoadState('domcontentloaded', { timeout: 30000 }).catch(() => undefined);
+      await this.sleep(this.randomBetween(2500, 4500));
+      if (!this.running) return 'stopped';
+
+      const currentUrl = igPage.url().toLowerCase();
+      if (currentUrl.includes('/accounts/login') || currentUrl.includes('/challenge')) {
+        const resumed = await this.waitForUserResume(
+          'Instagram demande une connexion ou une vérification. Réglez-le dans l’onglet Instagram, puis cliquez sur « Reprendre le bot ».'
+        );
+        return resumed ? 'paused' : 'stopped';
+      }
+
+      if (await this.hasSecurityChallenge(igPage)) {
+        const resumed = await this.waitForUserResume(
+          'CAPTCHA / vérification de sécurité détecté sur Instagram. Résolvez-le dans Chromium, puis cliquez sur « Reprendre le bot ».'
+        );
+        return resumed ? 'paused' : 'stopped';
+      }
+
+      const bodyText = await igPage.locator('body').innerText().catch(() => '');
+      if (
+        /sorry, this page isn't available|cette page n'est malheureusement pas disponible|page not found/i.test(
+          bodyText
+        )
+      ) {
+        this.log('warning', `Page Instagram indisponible : ${igPage.url()}`);
+        return 'unavailable';
+      }
+
+      if (action === 'follow') {
+        const followState = await this.waitForInstagramFollowState(igPage);
+        if (followState.state === 'already_following') {
+          this.log('info', `Compte déjà suivi sur Instagram (${followState.label}), passage à la vérification`);
+          return 'ok';
+        }
+        if (followState.state === 'not_found' || !followState.button) {
+          this.log(
+            'warning',
+            `Bouton Follow/Suivre introuvable sur Instagram (boutons visibles : ${followState.seenButtons.join(', ') || 'aucun'})`
+          );
+          return 'failed';
+        }
+
+        await followState.button.click();
+        this.log('info', `Clic sur « ${followState.label} » sur Instagram, confirmation du changement...`);
+
+        const confirmedOnIg = await this.waitForFollowConfirmation(igPage);
+        if (confirmedOnIg === 'blocked') {
+          await this.waitForUserResume(
+            'Instagram limite temporairement les actions (« Try Again Later / Action Blocked »). Patientez puis cliquez sur « Reprendre le bot ».'
+          );
+          return 'paused';
+        }
+
+        if (confirmedOnIg === 'unchanged') {
+          this.log('warning', 'Le bouton affiche toujours Follow/Suivre après le clic');
+          return 'failed';
+        }
+
+        await this.sleep(this.randomBetween(1500, 3000));
+        return 'ok';
+      } else {
+        // Like action
+        const likeState = await this.waitForInstagramLikeState(igPage);
+        if (likeState.state === 'already_liked') {
+          this.log('info', 'Publication déjà likée sur Instagram, passage à la vérification');
+          return 'ok';
+        }
+        if (likeState.state === 'not_found') {
+          this.log(
+            'warning',
+            `Bouton Like/J’aime introuvable sur Instagram (labels vus : ${likeState.seenLabels.join(', ') || 'aucun'})`
+          );
+          return 'failed';
+        }
+
+        const likeTarget = igPage.locator('[data-igbot-like="1"]').first();
+        await likeTarget.scrollIntoViewIfNeeded().catch(() => undefined);
+        await this.sleep(300);
+        await likeTarget.click();
+        this.log('info', `Clic sur « ${likeState.label} » sur Instagram, confirmation...`);
+
+        const confirmedLike = await this.waitForLikeConfirmation(igPage);
+        if (confirmedLike === 'blocked') {
+          await this.waitForUserResume(
+            'Instagram limite temporairement les actions (« Try Again Later / Action Blocked »). Patientez puis cliquez sur « Reprendre le bot ».'
+          );
+          return 'paused';
+        }
+
+        if (confirmedLike === 'unchanged') {
+          this.log('warning', 'Le statut Like n’a pas changé sur Instagram après le clic');
+          return 'failed';
+        }
+
+        await this.sleep(this.randomBetween(1500, 2500));
+        return 'ok';
+      }
+    } catch (error: unknown) {
+      const message = error instanceof Error ? error.message : String(error);
+      this.log('error', `Erreur dans l’onglet Instagram : ${message}`);
+      return 'failed';
+    } finally {
+      if (!igPage.isClosed() && !this.pausedReason) {
+        await igPage.close().catch(() => undefined);
+      }
+    }
+  }
+
+  private async waitForInstagramFollowState(
+    igPage: Page
+  ): Promise<{ state: 'can_follow' | 'already_following' | 'not_found'; button?: Locator; label?: string; seenButtons: string[] }> {
+    const deadline = Date.now() + 12000;
+    let seenButtons: string[] = [];
+
+    while (Date.now() < deadline && this.running) {
+      const buttons = igPage.locator('header button, main button, header [role="button"], main [role="button"]');
+      const count = await buttons.count().catch(() => 0);
+      const labels: string[] = [];
+
+      for (let i = 0; i < count; i++) {
+        const btn = buttons.nth(i);
+        if (!(await btn.isVisible().catch(() => false))) continue;
+        const raw = await btn.innerText().catch(() => '');
+        const text = raw.replace(/\s+/g, ' ').trim();
+        if (!text) continue;
+        labels.push(text);
+
+        if (/^(suivi\(e\)|suivi|abonné\(e\)|abonné|following|requested|demandé|en attente)\b/i.test(text)) {
+          return { state: 'already_following', label: text, seenButtons: labels };
+        }
+
+        if (/^(suivre|follow|s'abonner|follow back|suivre en retour)$/i.test(text)) {
+          return { state: 'can_follow', button: btn, label: text, seenButtons: labels };
+        }
+      }
+
+      seenButtons = labels;
+      await this.sleep(500);
+    }
+
+    return { state: 'not_found', seenButtons };
+  }
+
+  private async waitForFollowConfirmation(igPage: Page): Promise<'confirmed' | 'blocked' | 'unchanged'> {
+    const deadline = Date.now() + 7000;
+    while (Date.now() < deadline && this.running) {
+      const afterText = await igPage.locator('body').innerText().catch(() => '');
+      if (/try again later|action blocked|réessayez plus tard|action bloquée|limit how often/i.test(afterText)) {
+        return 'blocked';
+      }
+
+      const buttons = igPage.locator('header button, main button, header [role="button"], main [role="button"]');
+      const count = await buttons.count().catch(() => 0);
+      let stillShowsFollow = false;
+
+      for (let i = 0; i < count; i++) {
+        const btn = buttons.nth(i);
+        if (!(await btn.isVisible().catch(() => false))) continue;
+        const text = (await btn.innerText().catch(() => '')).replace(/\s+/g, ' ').trim();
+        if (!text) continue;
+
+        if (/^(suivi\(e\)|suivi|abonné\(e\)|abonné|following|requested|demandé|en attente)\b/i.test(text)) {
+          return 'confirmed';
+        }
+        if (/^(suivre|follow|s'abonner|follow back|suivre en retour)$/i.test(text)) {
+          stillShowsFollow = true;
+        }
+      }
+
+      if (!stillShowsFollow && count > 0) {
+        return 'confirmed';
+      }
+
+      await this.sleep(500);
+    }
+
+    return 'unchanged';
+  }
+
+  private async waitForInstagramLikeState(
+    igPage: Page
+  ): Promise<{ state: 'can_like' | 'already_liked' | 'not_found'; label?: string; seenLabels: string[] }> {
+    const deadline = Date.now() + 12000;
+    let seenLabels: string[] = [];
+
+    while (Date.now() < deadline && this.running) {
+      const result = await igPage.evaluate(() => {
+        document.querySelectorAll('[data-igbot-like]').forEach((el) => el.removeAttribute('data-igbot-like'));
+
+        const likeRegex = /^(like|j['’]aime)$/i;
+        const unlikeRegex = /^(unlike|je n['’]aime plus|ne plus aimer)$/i;
+
+        const nodes = Array.from(
+          document.querySelectorAll<HTMLElement>('svg[aria-label], button[aria-label], [role="button"][aria-label]')
+        );
+
+        const seen: string[] = [];
+        const likeCandidates: Array<{ target: HTMLElement; label: string; score: number }> = [];
+        let hasMainUnlike = false;
+
+        for (const node of nodes) {
+          const rect = node.getBoundingClientRect();
+          if (rect.width <= 0 || rect.height <= 0) continue;
+          const label = (node.getAttribute('aria-label') || '').trim();
+          if (!label) continue;
+          if (!seen.includes(label)) seen.push(label);
+
+          const isInViewport =
+            rect.top >= 0 &&
+            rect.left >= 0 &&
+            rect.bottom <= window.innerHeight + 250 &&
+            rect.right <= window.innerWidth;
+
+          if (unlikeRegex.test(label) && rect.width >= 18) {
+            hasMainUnlike = true;
+          }
+
+          if (likeRegex.test(label)) {
+            const clickable =
+              (node.closest('button, [role="button"]') as HTMLElement | null) || node;
+            const clickRect = clickable.getBoundingClientRect();
+            if (clickRect.width <= 0 || clickRect.height <= 0) continue;
+
+            // Main post/reel heart icons are >= 20px (comment hearts are 12px)
+            let score = rect.width >= 20 ? 100 : 10;
+            if (isInViewport) score += 50;
+            if (node.closest('article, main')) score += 20;
+
+            likeCandidates.push({ target: clickable, label, score });
+          }
+        }
+
+        if (likeCandidates.length > 0) {
+          likeCandidates.sort((a, b) => b.score - a.score);
+          likeCandidates[0].target.setAttribute('data-igbot-like', '1');
+          return { state: 'can_like' as const, label: likeCandidates[0].label, seen };
+        }
+
+        if (hasMainUnlike) {
+          return { state: 'already_liked' as const, seen };
+        }
+
+        return { state: 'not_found' as const, seen };
+      });
+
+      if (result.state === 'can_like' || result.state === 'already_liked') {
+        return { state: result.state, label: result.label, seenLabels: result.seen };
+      }
+
+      seenLabels = result.seen;
+      await this.sleep(500);
+    }
+
+    return { state: 'not_found', seenLabels };
+  }
+
+  private async waitForLikeConfirmation(igPage: Page): Promise<'confirmed' | 'blocked' | 'unchanged'> {
+    const deadline = Date.now() + 7000;
+    while (Date.now() < deadline && this.running) {
+      const afterText = await igPage.locator('body').innerText().catch(() => '');
+      if (/try again later|action blocked|réessayez plus tard|action bloquée|limit how often/i.test(afterText)) {
+        return 'blocked';
+      }
+
+      const isLiked = await igPage.evaluate(() => {
+        const unlikeRegex = /^(unlike|je n['’]aime plus|ne plus aimer)$/i;
+        const nodes = Array.from(
+          document.querySelectorAll<HTMLElement>('svg[aria-label], button[aria-label], [role="button"][aria-label]')
+        );
+        return nodes.some((node) => {
+          const rect = node.getBoundingClientRect();
+          if (rect.width < 18 || rect.height < 18) return false;
+          const label = (node.getAttribute('aria-label') || '').trim();
+          return unlikeRegex.test(label);
+        });
+      });
+
+      if (isLiked) {
+        return 'confirmed';
+      }
+
+      await this.sleep(400);
+    }
+
+    return 'unchanged';
+  }
+
+  private async waitForVerificationResult(prPage: Page): Promise<boolean> {
+    const deadline = Date.now() + 25000;
+    const verifyBtn = prPage.locator('button', { hasText: VERIFY_BUTTON_REGEX }).first();
+    const cancelBtn = prPage.locator('button, a', { hasText: CANCEL_PANEL_REGEX }).first();
+    const checkingText = prPage.locator('button, div', { hasText: /checking|vérification en cours/i }).first();
+    const submittedBanner = prPage
+      .locator('text=/on review|en vérification|open my tasks|ouvrir mes tâches/i')
+      .first();
+
+    // Give PR.Social a brief moment to start the verification request
+    await this.sleep(1200);
+
+    while (Date.now() < deadline && this.running) {
+      if (await submittedBanner.isVisible().catch(() => false)) {
+        return true;
+      }
+
+      const panelText = await this.getRightPanelText(prPage);
+      if (
+        /abonnement introuvable|non trouvé|not found|failed|échoué|vous n'avez pas|you haven't|couldn't verify|impossible de vérifier|not confirmed|not subscribed|pas abonné/i.test(
+          panelText
+        )
+      ) {
+        return false;
+      }
+
+      const verifyVisible = await verifyBtn.isVisible().catch(() => false);
+      const cancelVisible = await cancelBtn.isVisible().catch(() => false);
+      const isChecking = await checkingText.isVisible().catch(() => false);
+
+      // Fallback: panel closed completely without error
+      if (!verifyVisible && !cancelVisible && !isChecking) {
+        await this.sleep(600);
+        if (await submittedBanner.isVisible().catch(() => false)) {
+          return true;
+        }
+        const recheckText = await this.getRightPanelText(prPage);
+        if (
+          /abonnement introuvable|non trouvé|not found|failed|échoué|vous n'avez pas|you haven't|couldn't verify|impossible de vérifier|not confirmed|not subscribed|pas abonné/i.test(
+            recheckText
+          )
+        ) {
+          return false;
+        }
+        return true;
+      }
+
+      await this.sleep(800);
+    }
+
+    return false;
+  }
+
+  private async cancelCurrentTask(prPage: Page, brokenLink = false): Promise<void> {
+    try {
+      // If the 2-step confirmation is already showing, click "Yes, cancel it" directly
+      const confirmCancelBtn = prPage
+        .locator('button, a', { hasText: /^(yes, cancel it|oui, annuler)/i })
+        .first();
+      if (await confirmCancelBtn.isVisible().catch(() => false)) {
+        await confirmCancelBtn.click();
+        await this.sleep(1500);
+        this.log('info', 'Annulation confirmée de la tâche PR.Social');
+        return;
+      }
+
+      const selectorText = brokenLink
+        ? /le lien ne fonctionne pas|link doesn't work|link does not work|annuler la tâche|cancel task/i
+        : /annuler la tâche|cancel task|^cancel$/i;
+      const cancelBtn = prPage.locator('button, a', { hasText: selectorText }).first();
+      if (await cancelBtn.isVisible().catch(() => false)) {
+        await cancelBtn.click();
+        await this.sleep(800);
+
+        // PR.Social asks "Cancel this task? Yes, cancel it"
+        const confirmAfterClick = prPage
+          .locator('button, a', { hasText: /^(yes, cancel it|oui, annuler)/i })
+          .first();
+        if (await confirmAfterClick.isVisible().catch(() => false)) {
+          await confirmAfterClick.click();
+          await this.sleep(1200);
+        }
+
+        this.log('info', 'Tâche PR.Social annulée');
+      }
+    } catch {
+      // Ignore cancel errors
+    }
+  }
+
+  private randomBetween(min: number, max: number): number {
+    return Math.floor(Math.random() * (max - min + 1)) + min;
+  }
+
+  private sleep(ms: number): Promise<void> {
+    if (!this.running || this.abortController?.signal.aborted) {
+      return Promise.resolve();
+    }
+
+    return new Promise((resolve) => {
+      const signal = this.abortController?.signal;
+      const onAbort = () => {
+        clearTimeout(timer);
+        resolve();
+      };
+      const timer = setTimeout(() => {
+        signal?.removeEventListener('abort', onAbort);
+        resolve();
+      }, ms);
+
+      signal?.addEventListener('abort', onAbort, { once: true });
+    });
+  }
+}
