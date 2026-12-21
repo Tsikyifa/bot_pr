@@ -341,16 +341,42 @@ export class BrowserBot {
 
     if (process.env.BLOCK_HEAVY_RESOURCES === 'true') {
       // Follow/Like : innerText des boutons et aria-label, pas les fichiers image/média/police.
-      // Risque résiduel : un cœur de reel peut rester absent tant que le média n’est pas chargé,
-      // et un CAPTCHA composé d’images ne s’affiche plus.
+      // Exception : autoriser les images pendant la connexion manuelle, en pause, ou sur les écrans CAPTCHA/challenge.
+      const captchaOrAuthUrlRegex =
+        /captcha|recaptcha|hcaptcha|arkoselabs|funcaptcha|challenges\.cloudflare\.com|gstatic\.com\/recaptcha|fbsbx\.com\/captcha|\/(accounts\/login|accounts\/emailsignup|challenge|checkpoint|two_factor|login|signin|auth)\b/i;
+
       await context.route('**/*', (route) => {
-        const type = route.request().resourceType();
+        const request = route.request();
+        const type = request.resourceType();
         if (type === 'image' || type === 'media' || type === 'font') {
+          if (!this.running || this.pausedReason !== null) {
+            return route.continue().catch(() => undefined);
+          }
+
+          const reqUrl = request.url();
+          let frameUrl = '';
+          let pageUrl = '';
+          try {
+            const frame = request.frame();
+            frameUrl = frame.url();
+            pageUrl = frame.page().url();
+          } catch {
+            // Requête sans frame active (ex. worker) ou frame détachée
+          }
+
+          if (
+            captchaOrAuthUrlRegex.test(reqUrl) ||
+            captchaOrAuthUrlRegex.test(frameUrl) ||
+            captchaOrAuthUrlRegex.test(pageUrl)
+          ) {
+            return route.continue().catch(() => undefined);
+          }
+
           return route.abort().catch(() => undefined);
         }
         return route.continue().catch(() => undefined);
       });
-      this.log('info', 'Ressources lourdes bloquées (image, media, font)');
+      this.log('info', 'Ressources lourdes bloquées (image, media, font — hors connexion et CAPTCHA)');
     }
 
     this.context = context;
