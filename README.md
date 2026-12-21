@@ -43,7 +43,7 @@ npm install
 cp .env.example .env
 npm run dev
 ```
-Le serveur HTTP tourne sur `http://localhost:3001` et le WebSocket sur `ws://localhost:3002`.
+Le serveur HTTP et le WebSocket tournent sur `http://127.0.0.1:3001` (le WebSocket est sur le même port, ou sur `WS_PORT` s’il est défini). L’interface doit être ouverte sur `http://localhost:5173`.
 
 ### 3. Installer et lancer le Frontend (dans un autre terminal)
 ```bash
@@ -73,6 +73,8 @@ copy .env.example .env
 ```env
 PORT=3001
 HEADLESS=false
+MAX_CONCURRENT_BOTS=2
+BLOCK_HEAVY_RESOURCES=false
 # Décommentez seulement si Chrome n'est pas trouvé automatiquement :
 # CHROME_PATH=C:\Program Files\Google\Chrome\Application\chrome.exe
 # Pour Tor (Expert Bundle ou Tor Browser) :
@@ -94,7 +96,7 @@ Ouvrez ensuite `http://localhost:5173` dans votre navigateur.
 
 > **Important pour Windows** : ne copiez pas les dossiers `server/.browser-profile*` ou `server/.tor-data` d’un autre PC Linux vers Windows — laissez l’application créer des profils neufs sous Windows et reconnectez-vous une fois.
 
----
+--- 
 
 ## Guide d’utilisation
 
@@ -122,9 +124,21 @@ Ouvrez ensuite `http://localhost:5173` dans votre navigateur.
 
 ---
 
+## Performances sur PC modeste
+
+Sur un PC avec peu de RAM (environ 12 Go) et un disque dur mécanique, deux ou trois Chromium ouverts en même temps remplissent la mémoire. Windows se met alors à swapper sur le disque, et le troisième profil — souvent le plus gros, ou celui qui restaure beaucoup d’onglets — fait ramer toute la machine. Tor n’est pas en cause : le coût vient surtout des processus Chromium et des écritures de profil.
+
+Trois variables de `server/.env` réduisent cette charge. Redémarrez le serveur après les avoir modifiées.
+
+- **`HEADLESS`** — `true` lance Chromium sans fenêtre. Cela économise de la RAM et de l’affichage par rapport à une fenêtre maximisée (`false`, valeur par défaut). Gardez `false` le temps de vous connecter ou de résoudre un CAPTCHA, puis repassez à `true` pour les sessions longues.
+- **`MAX_CONCURRENT_BOTS`** — nombre maximum de bots que **Tout démarrer** lance en parallèle (défaut `2`). Les autres comptes prennent le statut **En attente** et partent seuls quand un bot s’arrête ou atteint sa limite de session. Les lancements sont espacés de 15 secondes, le temps que le disque et la mémoire encaissent l’ouverture du profil. Le bouton **Démarrer** d’une carte reste immédiat et peut dépasser cette limite.
+- **`BLOCK_HEAVY_RESOURCES`** — `false` par défaut. À `true`, le navigateur du bot ne télécharge plus les images, les médias (vidéo) ni les polices. La vérification Follow/Like ne lit pas ces fichiers : elle regarde le texte des boutons (`Follow`, `Suivre`, `Following`…) et les attributs `aria-label` du cœur. Le risque réel est ailleurs : Instagram affiche parfois le bouton Like seulement une fois le média chargé, et un CAPTCHA fait d’images ne s’affiche plus. Laissez `false` si les likes ou les vérifications humaines échouent.
+
+Au démarrage de chaque profil, le serveur écrit aussi dans les journaux la taille du dossier (en Mo) et le nombre de pages restaurées. Un dossier de plusieurs gigaoctets ou une longue liste de pages explique souvent le coup de mou du troisième compte. Les onglets restaurés au-delà du premier sont fermés tout de suite.
+
 ## Dépannage rapide
 
 - **Le navigateur ne s’ouvre pas sur Windows** : vérifiez le chemin de `chrome.exe` et définissez `CHROME_PATH` dans `server/.env`.
 - **« Tor n’est pas installé » sur Windows** : téléchargez le Tor Expert Bundle et renseignez `TOR_PATH=C:\chemin\vers\tor.exe` dans `server/.env`, puis redémarrez le serveur.
 - **CAPTCHA / Vérification humaine** : résolvez le contrôle directement dans la fenêtre Chrome/Chromium concernée puis cliquez sur **Reprendre** dans la console web.
-- **Port déjà utilisé (`3001` / `3002`)** : fermez l’ancien terminal backend ou modifiez `PORT` dans `server/.env`.
+- **Port déjà utilisé (`3001`)** : fermez l’ancien terminal backend ou modifiez `PORT` dans `server/.env`. Le WebSocket utilise le même port, sauf si `WS_PORT` est défini.

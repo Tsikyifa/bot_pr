@@ -194,6 +194,10 @@ export class BrowserBot {
       args: [
         ...(!headless ? ['--start-maximized'] : []),
         '--disable-blink-features=AutomationControlled',
+        '--disable-extensions',
+        '--disable-background-networking',
+        '--disk-cache-size=52428800',
+        '--js-flags=--max-old-space-size=512',
       ],
       ...(effectiveProxy?.server
         ? {
@@ -225,8 +229,68 @@ export class BrowserBot {
       }
     });
 
+    const pagesAtLaunch = context.pages();
+    const openPageCount = pagesAtLaunch.length;
+    for (const extraPage of pagesAtLaunch.slice(1)) {
+      await extraPage.close().catch(() => undefined);
+    }
+
+    const profileSizeMb = await this.measureProfileSizeMb(this.profileDir);
+    this.log(
+      'info',
+      `Diagnostic profil : ${profileSizeMb.toFixed(1)} Mo, ${openPageCount} page(s) ouverte(s) juste après le lancement`
+    );
+
+    if (process.env.BLOCK_HEAVY_RESOURCES === 'true') {
+      // Follow/Like : innerText des boutons et aria-label, pas les fichiers image/média/police.
+      // Risque résiduel : un cœur de reel peut rester absent tant que le média n’est pas chargé,
+      // et un CAPTCHA composé d’images ne s’affiche plus.
+      await context.route('**/*', (route) => {
+        const type = route.request().resourceType();
+        if (type === 'image' || type === 'media' || type === 'font') {
+          return route.abort().catch(() => undefined);
+        }
+        return route.continue().catch(() => undefined);
+      });
+      this.log('info', 'Ressources lourdes bloquées (image, media, font)');
+    }
+
     this.context = context;
     return context;
+  }
+
+  private async measureProfileSizeMb(dir: string): Promise<number> {
+    const bytes = await this.directorySizeBytes(dir);
+    return bytes / (1024 * 1024);
+  }
+
+  private async directorySizeBytes(dir: string): Promise<number> {
+    let total = 0;
+    let entries: fs.Dirent[];
+    try {
+      entries = await fs.promises.readdir(dir, { withFileTypes: true });
+    } catch {
+      return 0;
+    }
+
+    for (const entry of entries) {
+      const fullPath = path.join(dir, entry.name);
+      try {
+        if (entry.isSymbolicLink()) {
+          continue;
+        }
+        if (entry.isDirectory()) {
+          total += await this.directorySizeBytes(fullPath);
+        } else if (entry.isFile()) {
+          const stat = await fs.promises.stat(fullPath);
+          total += stat.size;
+        }
+      } catch {
+        // Fichier verrouillé par Chromium ou illisible : on l’ignore.
+      }
+    }
+
+    return total;
   }
 
   async openForLogin(): Promise<void> {
@@ -238,7 +302,7 @@ export class BrowserBot {
       await prPage.goto(PR_SOCIAL_TASKS_URL, { waitUntil: 'domcontentloaded' });
     }
 
-    const hasInstagramTab = pages.some((p) => p.url().includes('instagram.com'));
+    const hasInstagramTab = context.pages().some((p) => p.url().includes('instagram.com') && !p.isClosed());
     if (!hasInstagramTab) {
       const igPage = await context.newPage();
       await igPage.goto(INSTAGRAM_HOME_URL, { waitUntil: 'domcontentloaded' });

@@ -66,7 +66,15 @@ export interface WorkerProfile {
   proxy?: WorkerProxyConfig;
 }
 
-export interface WorkerState extends WorkerProfile {
+/** Proxy exposé au tableau de bord : jamais de mot de passe. */
+export interface PublicWorkerProxy {
+  server: string;
+  hasPassword: boolean;
+}
+
+export interface WorkerState extends Omit<WorkerProfile, 'proxy'> {
+  proxy?: PublicWorkerProxy;
+  queued: boolean;
   bot: BotState;
 }
 

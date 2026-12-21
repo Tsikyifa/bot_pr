@@ -186,6 +186,15 @@ export class WorkersStore {
     if (updates.proxy !== undefined) {
       const normalized = normalizeProxyConfig(updates.proxy);
       if (normalized) {
+        // Le tableau de bord ne renvoie plus les secrets : un champ vide conserve la valeur déjà stockée.
+        if (target.proxy && target.proxy.server === normalized.server) {
+          if (!normalized.username && target.proxy.username) {
+            normalized.username = target.proxy.username;
+          }
+          if (!normalized.password && target.proxy.password) {
+            normalized.password = target.proxy.password;
+          }
+        }
         target.proxy = normalized;
       } else {
         delete target.proxy;

@@ -29,6 +29,7 @@ interface StatsSummary {
 
 interface WorkerProxyConfig {
   server: string;
+  hasPassword?: boolean;
   username?: string;
   password?: string;
 }
@@ -56,6 +57,7 @@ interface WorkerState {
   profileDirName: string;
   networkMode?: WorkerNetworkMode;
   proxy?: WorkerProxyConfig;
+  queued?: boolean;
   bot: BotState;
 }
 
@@ -73,7 +75,7 @@ interface ToastMessage {
 type LogFilter = 'all' | 'success' | 'warning' | 'error';
 
 const API_URL = 'http://localhost:3001';
-const WS_URL = 'ws://localhost:3002';
+const WS_URL = 'ws://localhost:3001';
 const HISTORY_STORAGE_KEY = 'pr_bot_history_stats';
 
 const EMPTY_HISTORY: StatsSummary = {
@@ -293,7 +295,7 @@ function App() {
       const response = await fetch(`${API_URL}/api/workers/${worker.id}/stop`, { method: 'POST' });
       const data = await response.json();
       if (response.ok) {
-        showToast('info', `${worker.name} arrêté`);
+        showToast('info', data.message || `${worker.name} arrêté`);
       } else {
         showToast('error', `Impossible d’arrêter ${worker.name} : ${data.error}`);
       }
@@ -331,7 +333,7 @@ function App() {
       });
       const data = await response.json();
       if (response.ok) {
-        showToast('success', 'Tous les comptes ont été démarrés');
+        showToast('success', data.message || 'Démarrage lancé');
       } else {
         showToast('error', `Erreur : ${data.error}`);
       }
@@ -348,7 +350,7 @@ function App() {
       const response = await fetch(`${API_URL}/api/workers/stop-all`, { method: 'POST' });
       const data = await response.json();
       if (response.ok) {
-        showToast('info', 'Tous les comptes ont été arrêtés');
+        showToast('info', data.message || 'Tous les comptes ont été arrêtés');
       } else {
         showToast('error', `Erreur : ${data.error}`);
       }
@@ -500,6 +502,7 @@ function App() {
   };
 
   const runningCount = workers.filter((w) => w.bot.running).length;
+  const queuedCount = workers.filter((w) => w.queued && !w.bot.running).length;
   const pausedWorkers = workers.filter((w) => Boolean(w.bot.pausedReason));
   const anyRunning = runningCount > 0;
 
@@ -508,11 +511,23 @@ function App() {
   const earned = workers.reduce((sum, w) => sum + (w.bot.stats?.earned ?? 0), 0);
   const completionRate = totalOrders > 0 ? Math.round((completedOrders / totalOrders) * 100) : 0;
 
+  const logsSignature = useMemo(() => {
+    const parts: string[] = [];
+    for (const worker of workers) {
+      parts.push(worker.id, worker.name);
+      for (const entry of worker.bot.logs ?? []) {
+        parts.push(entry.timestamp, entry.level, entry.message);
+      }
+    }
+    return parts.join('\u0001');
+  }, [workers]);
+
   const mergedLogs = useMemo(() => {
     const list: Array<LogEntry & { workerName: string; workerId: string }> = [];
     for (const worker of workers) {
       if (selectedWorkerId !== 'all' && worker.id !== selectedWorkerId) continue;
       for (const entry of worker.bot.logs ?? []) {
+        if (logFilter !== 'all' && entry.level !== logFilter) continue;
         list.push({
           ...entry,
           workerName: worker.name,
@@ -521,23 +536,28 @@ function App() {
       }
     }
     list.sort((a, b) => a.timestamp.localeCompare(b.timestamp));
-    return list.filter((entry) => (logFilter === 'all' ? true : entry.level === logFilter));
-  }, [logFilter, selectedWorkerId, workers]);
+    return list;
+    // `workers` est lu uniquement quand la signature des logs change.
+    // Sinon le tri est ignoré même si le tableau de bord a été renvoyé.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [logsSignature, logFilter, selectedWorkerId]);
 
   useEffect(() => {
     if (autoScroll && logsEndRef.current) {
-      logsEndRef.current.scrollIntoView({ behavior: 'smooth', block: 'end' });
+      logsEndRef.current.scrollIntoView({ behavior: 'instant', block: 'end' });
     }
-  }, [mergedLogs.length, autoScroll]);
+  }, [mergedLogs, autoScroll]);
 
   const globalStatusClass =
-    pausedWorkers.length > 0 ? 'paused' : anyRunning ? 'running' : 'stopped';
+    pausedWorkers.length > 0 ? 'paused' : anyRunning ? 'running' : queuedCount > 0 ? 'queued' : 'stopped';
   const globalStatusLabel =
     pausedWorkers.length > 0
       ? `${pausedWorkers.length} en pause`
       : anyRunning
-        ? `${runningCount}/${workers.length} actifs`
-        : 'Tous à l’arrêt';
+        ? `${runningCount}/${workers.length} actifs${queuedCount > 0 ? ` · ${queuedCount} en attente` : ''}`
+        : queuedCount > 0
+          ? `${queuedCount} en attente`
+          : 'Tous à l’arrêt';
 
   return (
     <div className="app-shell">
@@ -734,12 +754,16 @@ function App() {
                     ? 'paused'
                     : worker.bot.running
                       ? 'running'
-                      : 'stopped';
+                      : worker.queued
+                        ? 'queued'
+                        : 'stopped';
                   const statusText = worker.bot.pausedReason
                     ? 'En pause'
                     : worker.bot.running
                       ? 'En cours'
-                      : 'Arrêté';
+                      : worker.queued
+                        ? 'En attente'
+                        : 'Arrêté';
                   const isEditing = editingWorkerId === worker.id;
 
                   return (
@@ -846,12 +870,14 @@ function App() {
                                   type="password"
                                   value={editProxyPassword}
                                   onChange={(e) => setEditProxyPassword(e.target.value)}
-                                  placeholder="Mot de passe (opt.)"
+                                  placeholder="Mot de passe (vide = inchangé)"
                                   className="control"
                                 />
                               </div>
                               <div className="proxy-hint">
                                 HTTP/HTTPS accepte identifiants ; SOCKS5 fonctionne sans mot de passe (ex. tunnel SSH).
+                                Laissez l’utilisateur et le mot de passe vides pour conserver ceux déjà enregistrés.
+                                {worker.proxy?.hasPassword ? ' Un mot de passe est déjà enregistré.' : ''}
                               </div>
                             </>
                           )}
@@ -904,14 +930,14 @@ function App() {
                               Nouvelle IP
                             </button>
                           )}
-                          {worker.bot.running ? (
+                          {worker.bot.running || worker.queued ? (
                             <button
                               type="button"
                               onClick={() => stopWorker(worker)}
                               disabled={loading}
                               className="btn btn-danger btn-sm"
                             >
-                              Arrêter
+                              {worker.queued && !worker.bot.running ? 'Retirer' : 'Arrêter'}
                             </button>
                           ) : (
                             <button
@@ -934,7 +960,7 @@ function App() {
                               );
                               setEditProxyServer(worker.proxy?.server || '');
                               setEditProxyUsername(worker.proxy?.username || '');
-                              setEditProxyPassword(worker.proxy?.password || '');
+                              setEditProxyPassword('');
                             }}
                             disabled={worker.bot.running}
                             className="btn btn-secondary btn-sm"
@@ -1022,7 +1048,7 @@ function App() {
                   <button
                     type="button"
                     onClick={startAllWorkers}
-                    disabled={loading || runningCount === workers.length}
+                    disabled={loading || workers.length === 0 || runningCount + queuedCount === workers.length}
                     className="btn btn-primary"
                   >
                     Tout démarrer ({workers.length})
@@ -1030,7 +1056,7 @@ function App() {
                   <button
                     type="button"
                     onClick={stopAllWorkers}
-                    disabled={loading || !anyRunning}
+                    disabled={loading || (!anyRunning && queuedCount === 0)}
                     className="btn btn-danger"
                   >
                     Tout arrêter

@@ -119,6 +119,16 @@
   background: var(--text-muted);
 }
 
+.pill.queued {
+  border-color: rgba(56, 189, 248, 0.35);
+  background: var(--info-soft);
+  color: #7dd3fc;
+}
+
+.pill.queued .pill-dot {
+  background: var(--info);
+}
+
 @keyframes pulse-dot {
   0%, 100% { opacity: 1; }
   50% { opacity: 0.45; }
