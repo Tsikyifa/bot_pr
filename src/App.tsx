@@ -278,7 +278,10 @@ function App() {
       });
       const data = await response.json();
       if (response.ok) {
-        showToast('success', `${worker.name} démarré`);
+        showToast(
+          data.queued ? 'info' : 'success',
+          data.queued ? data.message || `${worker.name} en attente` : `${worker.name} démarré`
+        );
       } else {
         showToast('error', `Échec du démarrage (${worker.name}) : ${data.error}`);
       }

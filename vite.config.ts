@@ -6,7 +6,8 @@ export default defineConfig({
   plugins: [react()],
   server: {
     watch: {
-      ignored: ['*/server/.browser-profile/**'],
+      ignored: ['**/server/**'],
     },
   },
 })
+

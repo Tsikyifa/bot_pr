@@ -110,14 +110,31 @@ function clearStartQueue(): void {
   }
 }
 
-function runningBotCount(): number {
+function runningBotCount(excludedWorkerId?: string): number {
   let count = 0;
-  for (const bot of bots.values()) {
-    if (bot.getState().running) {
+  for (const [id, bot] of bots.entries()) {
+    if (excludedWorkerId && id === excludedWorkerId) continue;
+    if (bot.getState().running || bot.hasOpenBrowser()) {
       count += 1;
     }
   }
   return count;
+}
+
+function hasClosingBrowsers(): boolean {
+  for (const bot of bots.values()) {
+    if (bot.isClosing()) {
+      return true;
+    }
+  }
+  return false;
+}
+
+async function waitForClosingBrowsers(): Promise<void> {
+  const closing = Array.from(bots.values()).filter((bot) => bot.isClosing());
+  if (closing.length > 0) {
+    await Promise.all(closing.map((bot) => bot.waitForClose()));
+  }
 }
 
 function spacingWaitMs(): number {
@@ -137,7 +154,11 @@ function schedulePump(): void {
   if (startQueue.length === 0 || pumping || queuePumpTimer) {
     return;
   }
-  if (runningBotCount() >= MAX_CONCURRENT_BOTS) {
+  if (hasClosingBrowsers()) {
+    return;
+  }
+  const next = startQueue[0];
+  if (!next || runningBotCount(next.workerId) >= MAX_CONCURRENT_BOTS) {
     return;
   }
   queuePumpTimer = setTimeout(() => {
@@ -154,13 +175,25 @@ async function pumpQueue(): Promise<void> {
   const generation = queueGeneration;
   try {
     while (generation === queueGeneration && startQueue.length > 0) {
-      if (runningBotCount() >= MAX_CONCURRENT_BOTS) {
+      await waitForClosingBrowsers();
+      if (generation !== queueGeneration || startQueue.length === 0) {
+        break;
+      }
+      const peek = startQueue[0];
+      if (runningBotCount(peek.workerId) >= MAX_CONCURRENT_BOTS) {
         break;
       }
       const waitMs = spacingWaitMs();
       if (waitMs > 0) {
         await delay(waitMs);
-        if (generation !== queueGeneration || runningBotCount() >= MAX_CONCURRENT_BOTS) {
+        if (generation !== queueGeneration || startQueue.length === 0) {
+          break;
+        }
+        await waitForClosingBrowsers();
+        if (generation !== queueGeneration || startQueue.length === 0) {
+          break;
+        }
+        if (runningBotCount(startQueue[0].workerId) >= MAX_CONCURRENT_BOTS) {
           break;
         }
       }
@@ -176,7 +209,7 @@ async function pumpQueue(): Promise<void> {
       await bot.start(next.config);
       if (generation !== queueGeneration) {
         if (bot.getState().running) {
-          bot.stop();
+          await bot.stop();
         }
         break;
       }
@@ -184,7 +217,11 @@ async function pumpQueue(): Promise<void> {
   } finally {
     pumping = false;
     broadcastDashboard();
-    if (generation === queueGeneration && startQueue.length > 0 && runningBotCount() < MAX_CONCURRENT_BOTS) {
+    if (
+      generation === queueGeneration &&
+      startQueue.length > 0 &&
+      runningBotCount(startQueue[0].workerId) < MAX_CONCURRENT_BOTS
+    ) {
       schedulePump();
     }
   }
@@ -389,29 +426,50 @@ app.post('/api/workers/:id/open', async (req, res) => {
 });
 
 app.post('/api/workers/:id/start', async (req, res) => {
-  const bot = bots.get(req.params.id);
+  const { id } = req.params;
+  const bot = bots.get(id);
   if (!bot) {
     return res.status(404).json({ error: 'Compte introuvable' });
   }
-  const wasRunning = bot.getState().running;
-  removeQueued(req.params.id);
-  const config = (req.body || {}) as Partial<BrowserBotConfig>;
-  await bot.start(config);
-  if (!wasRunning) {
-    lastLaunchAt = Date.now();
+  if (bot.getState().running) {
+    return res.json({ queued: false, message: 'Bot déjà en cours d’exécution' });
   }
+  if (isQueued(id)) {
+    return res.json({ queued: true, message: 'Compte déjà en file d’attente' });
+  }
+
+  const config = (req.body || {}) as Partial<BrowserBotConfig>;
+  if (
+    bot.isClosing() ||
+    hasClosingBrowsers() ||
+    startQueue.length > 0 ||
+    runningBotCount(id) >= MAX_CONCURRENT_BOTS
+  ) {
+    enqueueStart(id, config);
+    broadcastDashboard();
+    schedulePump();
+    return res.json({
+      queued: true,
+      message: `Limite de concurrence atteinte (${MAX_CONCURRENT_BOTS} max). Compte mis en file d’attente.`,
+    });
+  }
+
+  await bot.start(config);
+  lastLaunchAt = Date.now();
   broadcastDashboard();
-  res.json({ message: 'Bot démarré' });
+  res.json({ queued: false, message: 'Bot démarré' });
 });
 
-app.post('/api/workers/:id/stop', (req, res) => {
+app.post('/api/workers/:id/stop', async (req, res) => {
   const bot = bots.get(req.params.id);
   if (!bot) {
     return res.status(404).json({ error: 'Compte introuvable' });
   }
   const wasQueued = removeQueued(req.params.id);
-  if (bot.getState().running) {
-    bot.stop();
+  if (bot.getState().running || bot.hasOpenBrowser()) {
+    await bot.stop();
+    broadcastDashboard();
+    schedulePump();
     res.json({ message: 'Bot arrêté' });
     return;
   }
@@ -457,13 +515,13 @@ app.post('/api/workers/start-all', (req, res) => {
   });
 });
 
-app.post('/api/workers/stop-all', (_req, res) => {
+app.post('/api/workers/stop-all', async (_req, res) => {
   clearStartQueue();
-  for (const bot of bots.values()) {
-    if (bot.getState().running) {
-      bot.stop();
-    }
-  }
+  await Promise.all(
+    Array.from(bots.values()).map((bot) =>
+      bot.getState().running || bot.hasOpenBrowser() ? bot.stop() : Promise.resolve()
+    )
+  );
   broadcastDashboard();
   res.json({ message: 'Tous les comptes ont été arrêtés' });
 });
