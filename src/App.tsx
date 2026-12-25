@@ -482,28 +482,6 @@ function App() {
     }
   };
 
-  const resetHistoryStats = async () => {
-    setLoading(true);
-    try {
-      const response = await fetch(`${API_URL}/api/stats/reset`, { method: 'POST' });
-      const data = await response.json();
-      if (response.ok) {
-        const nextHistory = data.history || EMPTY_HISTORY;
-        setHistoryStats(nextHistory);
-        localStorage.setItem(HISTORY_STORAGE_KEY, JSON.stringify(nextHistory));
-        showToast('info', 'Historique des gains réinitialisé');
-      } else {
-        showToast('error', `Échec de la réinitialisation : ${data.error}`);
-      }
-    } catch {
-      localStorage.removeItem(HISTORY_STORAGE_KEY);
-      setHistoryStats(EMPTY_HISTORY);
-      showToast('info', 'Cache local des gains vidé');
-    } finally {
-      setLoading(false);
-    }
-  };
-
   const runningCount = workers.filter((w) => w.bot.running).length;
   const queuedCount = workers.filter((w) => w.queued && !w.bot.running).length;
   const pausedWorkers = workers.filter((w) => Boolean(w.bot.pausedReason));
@@ -662,14 +640,6 @@ function App() {
                   Aperçu des gains
                   <span className="panel-badge">BD locale + Web</span>
                 </h2>
-                <button
-                  type="button"
-                  onClick={resetHistoryStats}
-                  disabled={loading}
-                  className="filter-chip"
-                >
-                  Réinitialiser
-                </button>
               </div>
               <div className="panel-body history-body">
                 <div className="history-grid">

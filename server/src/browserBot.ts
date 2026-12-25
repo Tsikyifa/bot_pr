@@ -209,7 +209,7 @@ export class BrowserBot {
   getState(): BotState {
     return {
       running: this.running,
-      stats: this.stats,
+      stats: this.statsStore?.getWorkerStats(this.workerId) || this.stats,
       history: this.statsStore?.getSummary(),
       lastActivity: new Date().toISOString(),
       logs: this.logs,
@@ -790,6 +790,7 @@ export class BrowserBot {
         }
 
         this.stats.totalOrders++;
+        this.statsStore?.recordAttempt(this.workerId);
         this.emitState();
 
         await startBtn.click({ timeout: scaledMs(3000) });
@@ -900,7 +901,7 @@ export class BrowserBot {
         if (reward! > 0) {
           this.stats.earned += reward!;
         }
-        this.statsStore?.recordTask(reward!, 1);
+        this.statsStore?.recordTask(reward!, this.workerId, 1);
         this.log(
           'success',
           `Tâche soumise / vérifiée en ${verifyElapsed} (total ${formatDuration(Date.now() - loopStartMs)}) (+$${reward!.toFixed(4)})`

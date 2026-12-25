@@ -320,10 +320,10 @@ app.get('/api/status', (_req, res) => {
 });
 
 app.post('/api/stats/reset', (_req, res) => {
-  statsStore.reset();
+  statsStore.resetToday();
   const state = getDashboardState();
   broadcastDashboard();
-  res.json({ message: 'Statistiques réinitialisées', history: state.history });
+  res.json({ message: 'Statistiques du jour réinitialisées', history: state.history });
 });
 
 // Workers management
@@ -541,6 +541,24 @@ async function shutdown() {
 process.on('SIGINT', () => void shutdown());
 process.on('SIGTERM', () => void shutdown());
 process.on('SIGHUP', () => void shutdown());
+
+let dashboardDateKey = new Intl.DateTimeFormat('en-CA', {
+  year: 'numeric',
+  month: '2-digit',
+  day: '2-digit',
+}).format(new Date());
+
+setInterval(() => {
+  const dateKey = new Intl.DateTimeFormat('en-CA', {
+    year: 'numeric',
+    month: '2-digit',
+    day: '2-digit',
+  }).format(new Date());
+  if (dateKey !== dashboardDateKey) {
+    dashboardDateKey = dateKey;
+    broadcastDashboard();
+  }
+}, 30_000);
 
 httpServer.listen(PORT, HOST, () => {
   console.log(`Serveur HTTP démarré sur http://${HOST}:${PORT}`);
